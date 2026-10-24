@@ -1110,6 +1110,12 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     return a.used;
 }
+// Query rows per block-selection launch: 256, fewer past a 262K context, so the [rows, max_blocks] scores stay the size
+// they are at 262K instead of growing with --max-context (the rows are independent: the same ids).
+int64_t sel_rows(int64_t max_blocks, const strata::kernels::QsaShapes& s) {
+    const int64_t budget = (int64_t) 256 * (262144 / s.idx_block + 2);
+    return std::clamp<int64_t>(budget / std::max<int64_t>(max_blocks, 1), 16, 256);
+}
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
@@ -1576,6 +1582,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    m.sel_batch = sel_rows(m.max_blocks, s);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -2353,7 +2360,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sel_rows(max_blocks, s), 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
     if (mmq_plan().any) {
