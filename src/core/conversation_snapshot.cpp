@@ -316,6 +316,14 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        {   // both pools in (mapped) host memory (--kv-resident): a memcpy on threads, in 16 MiB jobs, as kv_save/restore
+            std::vector<CopyJob> jobs;
+            constexpr size_t kJob = (size_t) 16 << 20;
+            for (size_t o = 0; o < sizes[i]; o += kJob)
+                jobs.push_back({static_cast<uint8_t*>(dst[i]) + o, static_cast<const uint8_t*>(src[i]) + o,
+                                std::min(kJob, sizes[i] - o)});
+            if (host_copy_threaded(jobs)) continue;
+        }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
