@@ -7,6 +7,10 @@
 #endif
 #include "strata/prefill/warm_policy.hpp"
 #include <atomic>
+#include <mutex>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
 #endif
@@ -3793,6 +3797,43 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    // STRATA_DBG_ROUTE_DUMP=<prefix>: per MoE layer and chunk, to <prefix>.dev<d>.bin, records of int32 {layer, p0, T,
+                    // K} + per token int32 ids[K] (sorted) + float {K-th chosen logit, best unchosen logit} (debug, synchronous)
+                    if (static const char* rd = std::getenv("STRATA_DBG_ROUTE_DUMP"); rd != nullptr) {
+                        static std::once_flag rd_once;
+                        std::call_once(rd_once, [] { std::fprintf(stderr, "route dump: ON, writing %s.dev<N>.bin\n", rd); });
+                        const int64_t ne = m.g->n_expert;
+                        std::vector<float> lg((size_t) (T * ne));
+                        std::vector<int32_t> id((size_t) (T * K));
+                        cudaStreamSynchronize((cudaStream_t) m.cs);
+                        cudaMemcpy(lg.data(), m.logits, lg.size() * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(id.data(), m.ids, id.size() * 4, cudaMemcpyDeviceToHost);
+                        std::vector<int32_t> rec((size_t) (T * (K + 2)));
+                        std::vector<char> chosen((size_t) ne);
+                        for (int64_t t = 0; t < T; ++t) {
+                            int32_t* r = rec.data() + t * (K + 2);
+                            std::copy(id.begin() + t * K, id.begin() + (t + 1) * K, r);
+                            std::sort(r, r + K);
+                            const float* lt = lg.data() + t * ne;
+                            std::fill(chosen.begin(), chosen.end(), 0);
+                            float kmin = INFINITY, umax = -INFINITY;
+                            for (int64_t j = 0; j < K; ++j) if (r[j] >= 0 && r[j] < ne) { chosen[(size_t) r[j]] = 1; kmin = std::min(kmin, lt[r[j]]); }
+                            for (int64_t e = 0; e < ne; ++e) if (!chosen[(size_t) e]) umax = std::max(umax, lt[e]);
+                            std::memcpy(r + K, &kmin, 4);
+                            std::memcpy(r + K + 1, &umax, 4);
+                        }
+                        int dev = 0;
+                        cudaGetDevice(&dev);
+                        static std::mutex rd_mu;
+                        const std::lock_guard<std::mutex> lk(rd_mu);
+                        const std::string fn = std::string(rd) + ".dev" + std::to_string(dev) + ".bin";
+                        if (std::FILE* f = std::fopen(fn.c_str(), "ab")) {
+                            const int32_t hd[4] = {(int32_t) l, (int32_t) p0, (int32_t) T, (int32_t) K};
+                            std::fwrite(hd, 4, 4, f);
+                            std::fwrite(rec.data(), 4, rec.size(), f);
+                            std::fclose(f);
+                        }
+                    }
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
