@@ -4957,6 +4957,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         P.counts[0] = groups;
         P.counts[1] = entries;
         P.counts[2] = fetches;
+        {   // STRATA_PCIE_SHARE_LOG=1: running totals of the PCIe share (layer-windows with a share, experts fetched), every ~10 s
+            static const bool share_log = [] { const char* v = std::getenv("STRATA_PCIE_SHARE_LOG"); return v != nullptr && std::atoi(v) != 0; }();
+            if (share_log) {
+                static std::atomic<long long> lw{0}, lw_some{0}, n_fetch{0}, n_miss{0}, last_ns{0};
+                const long long w = ++lw;
+                if (fetches > 0) ++lw_some;
+                n_fetch += fetches; n_miss += nmiss;
+                const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                long long prev = last_ns.load();
+                if (now - prev > 10000000000ll && last_ns.compare_exchange_strong(prev, now))
+                    std::fprintf(stderr, "strata pcie share: %lld layer-windows, %lld with a PCIe share, %lld experts over PCIe, %lld misses\n",
+                                 w, lw_some.load(), n_fetch.load(), n_miss.load());
+            }
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);

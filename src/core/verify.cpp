@@ -2153,8 +2153,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
-            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-            uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+            int64_t per = 0;
+            uint8_t* stage = nullptr;
+            if (sink_.pcie_mode == 2) {
+                per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+            }
             auto fetch = [&](cudaStream_t s) {   // stage the PCIe share with a copy kernel, then point at staging
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, s);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), s);
@@ -2162,14 +2166,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // STRATA_FETCH_OVERLAP: forked after this group's plan copy (so after the previous PCIe groups read staging),
             // joined before the PCIe groups; it touches only staging and p_ptr2, which the VRAM groups never read
             const bool overlap = fetch_overlap_ && sink_.pcie_mode == 2 && !device_plan_ && m_bal_ == nullptr && !prof_on_;
-            if (overlap) {
+            bool fo_rec = true;
+            if (overlap) {   // (no return between fork and join: a failure is reported after the join)
                 if (cudaEventRecord(fo_plan_, cs) != cudaSuccess || cudaStreamWaitEvent(fo_s_, fo_plan_, 0) != cudaSuccess) {
                     err = "verify: the PCIe fetch's branch could not fork";
                     return false;
                 }
                 wait_flag_ge(m_flagB_, ring, fo_s_);
                 fetch(fo_s_);
-                if (cudaEventRecord(fo_done_, fo_s_) != cudaSuccess) { err = "verify: the PCIe fetch's branch could not join"; return false; }
+                fo_rec = cudaEventRecord(fo_done_, fo_s_) == cudaSuccess;
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true)) std::fprintf(stderr, "strata verify: STRATA_FETCH_OVERLAP: the PCIe share's fetch runs beside the VRAM experts\n");
             }
@@ -2177,7 +2182,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
             if (overlap) {
-                if (cudaStreamWaitEvent(cs, fo_done_, 0) != cudaSuccess) { err = "verify: the PCIe fetch's branch could not join"; return false; }
+                if (cudaStreamWaitEvent(cs, fo_done_, 0) != cudaSuccess || !fo_rec) { err = "verify: the PCIe fetch's branch could not join"; return false; }
             } else {
                 if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
                 else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
