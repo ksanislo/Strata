@@ -622,6 +622,10 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+    // STRATA_FETCH_OVERLAP=1: the PCIe share's fetch_blobs + rebase_ptrs on a graph branch beside the VRAM experts
+    bool fetch_overlap_ = false;
+    cudaStream_t fo_s_ = nullptr;
+    cudaEvent_t fo_plan_ = nullptr, fo_done_ = nullptr;
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
     bool df_branch_ = false;

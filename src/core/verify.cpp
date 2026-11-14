@@ -621,6 +621,7 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (fo_s_) cudaStreamSynchronize(fo_s_);
     for (int l = 0; l < 2; ++l) {
         for (auto& e : exec_[l])
             if (e) cudaGraphExecDestroy(e);
@@ -646,6 +647,9 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
+    if (fo_s_) cudaStreamDestroy(fo_s_);
+    for (cudaEvent_t e : {fo_plan_, fo_done_})
+        if (e) cudaEventDestroy(e);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
@@ -1021,6 +1025,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
+    }
+    {   // STRATA_FETCH_OVERLAP=1 (opt-in): the PCIe share's copy kernel beside the VRAM experts (record_window's post)
+        const char* v = std::getenv("STRATA_FETCH_OVERLAP");
+        fetch_overlap_ = v != nullptr && std::atoi(v) != 0;
+        if (fetch_overlap_ && fo_s_ == nullptr &&
+            (make_stream(&fo_s_) != cudaSuccess ||
+             cudaEventCreateWithFlags(&fo_plan_, cudaEventDisableTiming) != cudaSuccess ||
+             cudaEventCreateWithFlags(&fo_done_, cudaEventDisableTiming) != cudaSuccess)) {
+            cudaGetLastError();
+            fetch_overlap_ = false;
+        }
+        fetch_overlap_ = fetch_overlap_ && fo_s_ != nullptr && fo_plan_ != nullptr && fo_done_ != nullptr;
     }
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
@@ -2137,18 +2153,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
+            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+            uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+            auto fetch = [&](cudaStream_t s) {   // stage the PCIe share with a copy kernel, then point at staging
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, s);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), s);
+            };
+            // STRATA_FETCH_OVERLAP: forked after this group's plan copy (so after the previous PCIe groups read staging),
+            // joined before the PCIe groups; it touches only staging and p_ptr2, which the VRAM groups never read
+            const bool overlap = fetch_overlap_ && sink_.pcie_mode == 2 && !device_plan_ && m_bal_ == nullptr && !prof_on_;
+            if (overlap) {
+                if (cudaEventRecord(fo_plan_, cs) != cudaSuccess || cudaStreamWaitEvent(fo_s_, fo_plan_, 0) != cudaSuccess) {
+                    err = "verify: the PCIe fetch's branch could not fork";
+                    return false;
+                }
+                wait_flag_ge(m_flagB_, ring, fo_s_);
+                fetch(fo_s_);
+                if (cudaEventRecord(fo_done_, fo_s_) != cudaSuccess) { err = "verify: the PCIe fetch's branch could not join"; return false; }
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true)) std::fprintf(stderr, "strata verify: STRATA_FETCH_OVERLAP: the PCIe share's fetch runs beside the VRAM experts\n");
+            }
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-            else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (overlap) {
+                if (cudaStreamWaitEvent(cs, fo_done_, 0) != cudaSuccess) { err = "verify: the PCIe fetch's branch could not join"; return false; }
+            } else {
+                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+                else wait_flag_ge(m_flagB_, ring, cs);             // the PCIe share is in staging (DMA) or mapped
+                if (sink_.pcie_mode == 2) fetch(cs);
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
