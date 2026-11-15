@@ -4781,8 +4781,9 @@ void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0,
 
 namespace {
 // STRATA_ROUTE_TAIL_SKIP_WSTATS=1 (debug): router-weight shares (w / the token's top-k sum) of the rank >= R entries,
-// by fate: 0 skipped, 1 resident (computed in VRAM), 2 missed but kept (another token of the window routes it above R)
-constexpr int kWsBins = 100, kWsRanks = 16, kWsCats = 3;
+// by fate: 0 skipped, 1 resident (computed in VRAM), 2 missed but kept (another token of the window routes it above R);
+// 3 per (layer, token): the summed share of its skipped entries (its "rank" slot = how many were skipped)
+constexpr int kWsBins = 100, kWsRanks = 16, kWsCats = 4;
 constexpr double kWsWidth = 0.25 / kWsBins;
 struct WStats {
     std::mutex mu;
@@ -4790,13 +4791,15 @@ struct WStats {
     double bn[kWsCats][kWsBins + 1] = {}, bs[kWsCats][kWsBins + 1] = {}, bs2[kWsCats][kWsBins + 1] = {};
     double rn[kWsCats][kWsRanks] = {}, rs[kWsCats][kWsRanks] = {}, rs2[kWsCats][kWsRanks] = {};
     double an[kWsRanks] = {}, as[kWsRanks] = {};   // every entry by rank (is the order the weight order?)
-    int64_t calls = 0, noweight = 0, next_print = 0;
+    int64_t calls = 0, noweight = 0, next_print = 0, tokens = 0;
     int rank = 7;
+    bool dirty = false;
 };
 WStats& wstats() { static WStats* w = new WStats(); return *w; }
 thread_local const float* t_pool_w = nullptr;
-const char* const kWsName[kWsCats] = {"skipped", "resident", "missed-kept"};
+const char* const kWsName[kWsCats] = {"skipped", "resident", "missed-kept", "token"};
 
+void wstats_file_locked(WStats& W);
 void wstats_write_locked(WStats& W, const char* why) {
     char line[1024];
     int o = std::snprintf(line, sizeof line, "strata: route tail skip wstats (%s, rank >= %d, %lld calls, %lld unweighed):", why,
@@ -4809,6 +4812,10 @@ void wstats_write_locked(WStats& W, const char* why) {
                            W.n[c] > 0 ? 100.0 * big / W.n[c] : 0.0);
     }
     std::fprintf(stderr, "%s\n", line);
+    wstats_file_locked(W);
+}
+void wstats_file_locked(WStats& W) {
+    W.dirty = false;
     const char* path = std::getenv("STRATA_ROUTE_TAIL_SKIP_WSTATS_FILE");
     if (path == nullptr || path[0] == '\0') return;
     const std::string tmp = std::string(path) + ".tmp";
@@ -4816,7 +4823,8 @@ void wstats_write_locked(WStats& W, const char* why) {
     if (f == nullptr) return;
     std::fprintf(f, "# strata route tail skip wstats v1: share = w / sum(top-k w); bins of %.6f over 0..0.25, bin %d = overflow\n",
                  kWsWidth, kWsBins);
-    std::fprintf(f, "rank %d\ncalls %lld\nnoweight %lld\n", W.rank, (long long) W.calls, (long long) W.noweight);
+    std::fprintf(f, "rank %d\ncalls %lld\nnoweight %lld\ntokens %lld\n", W.rank, (long long) W.calls,
+                 (long long) W.noweight, (long long) W.tokens);
     for (int c = 0; c < kWsCats; ++c) {
         std::fprintf(f, "cat %s %.0f %.17g %.17g\n", kWsName[c], W.n[c], W.s[c], W.s2[c]);
         for (int b = 0; b <= kWsBins; ++b)
@@ -4835,7 +4843,18 @@ bool tail_skip_wstats_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_WSTATS");
         const bool o = v != nullptr && std::atoi(v) != 0;
-        if (o) std::atexit([] { tail_skip_wstats_report("exit"); });
+        if (o) {
+            std::atexit([] { tail_skip_wstats_report("exit"); });
+            // the file follows within a second, so a harness can snapshot it between workload segments
+            std::thread([] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    WStats& W = wstats();
+                    std::lock_guard<std::mutex> lk(W.mu);
+                    if (W.dirty) wstats_file_locked(W);
+                }
+            }).detach();
+        }
         return o;
     }();
     return on;
@@ -4956,25 +4975,38 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::lock_guard<std::mutex> lk(W.mu);
             W.rank = R;
             ++W.calls;
-            for (int64_t i = 0; i < n && w != nullptr; ++i) {
-                const int64_t t = i / k, r = i % k;
-                const int32_t e = ids[i];
-                if (e < 0 || e >= d.n_expert) continue;
-                double sum = 0;
+            W.dirty = true;
+            for (int64_t t = 0; w != nullptr && t < n / k; ++t) {
+                ++W.tokens;
+                double sum = 0, tok_sh = 0;
+                int tok_cnt = 0;
                 for (int64_t j = t * k; j < (t + 1) * k; ++j)
                     if (ids[j] >= 0 && ids[j] < d.n_expert) sum += w[j];
                 if (!(sum > 0)) continue;
-                const double sh = (double) w[i] / sum;
-                if (r < kWsRanks) { W.an[r] += 1; W.as[r] += sh; }
-                if (r < R) continue;
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                const int c = (q < nd && skip_d[q]) ? 0
-                            : d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ? 1 : 2;
-                const int b = std::min(kWsBins, std::max(0, (int) (sh / kWsWidth)));
-                W.n[c] += 1; W.s[c] += sh; W.s2[c] += sh * sh;
-                W.bn[c][b] += 1; W.bs[c][b] += sh; W.bs2[c][b] += sh * sh;
-                if (r < kWsRanks) { W.rn[c][r] += 1; W.rs[c][r] += sh; W.rs2[c][r] += sh * sh; }
+                for (int64_t r = 0; r < k; ++r) {
+                    const int64_t i = t * k + r;
+                    const int32_t e = ids[i];
+                    if (e < 0 || e >= d.n_expert) continue;
+                    const double sh = (double) w[i] / sum;
+                    if (r < kWsRanks) { W.an[r] += 1; W.as[r] += sh; }
+                    if (r < R) continue;
+                    int q = 0;
+                    while (q < nd && distinct[q] != first_of[i]) ++q;
+                    const int c = (q < nd && skip_d[q]) ? 0
+                                : d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ? 1 : 2;
+                    const int b = std::min(kWsBins, std::max(0, (int) (sh / kWsWidth)));
+                    W.n[c] += 1; W.s[c] += sh; W.s2[c] += sh * sh;
+                    W.bn[c][b] += 1; W.bs[c][b] += sh; W.bs2[c][b] += sh * sh;
+                    if (r < kWsRanks) { W.rn[c][r] += 1; W.rs[c][r] += sh; W.rs2[c][r] += sh * sh; }
+                    if (c == 0) { tok_sh += sh; ++tok_cnt; }
+                }
+                if (tok_cnt > 0) {   // the (layer, token)'s summed skipped share
+                    const int tb = std::min(kWsBins, std::max(0, (int) (tok_sh / kWsWidth)));
+                    W.n[3] += 1; W.s[3] += tok_sh; W.s2[3] += tok_sh * tok_sh;
+                    W.bn[3][tb] += 1; W.bs[3][tb] += tok_sh; W.bs2[3][tb] += tok_sh * tok_sh;
+                    const int rc = std::min(kWsRanks - 1, tok_cnt);
+                    W.rn[3][rc] += 1; W.rs[3][rc] += tok_sh; W.rs2[3][rc] += tok_sh * tok_sh;
+                }
             }
             if (w == nullptr) ++W.noweight;
             static const int64_t every = [] {
