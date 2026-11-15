@@ -4777,6 +4777,10 @@ int tail_skip_rank() {
     return r;
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+bool tail_skip_renorm() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_RENORM"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
@@ -4857,6 +4861,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
         // zero, without renormalisation (the others keep the weight the router gave them).  Less PCIe and CPU work.
+        // STRATA_ROUTE_TAIL_SKIP_RENORM=1: the GPU rescales the token's kept weights (see tail_skip_renorm).
         const int tail_rank = tail_skip_rank();
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
@@ -4954,6 +4959,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.pcie_experts;
         }
         P.start2[fetches] = entries;
+        if (tail_skip_renorm()) {   // the skipped entries after the planned ones, for the GPU's renormalisation
+            int32_t nskip = 0;
+            int64_t last_t = -1;
+            for (int64_t i = 0; i < n; ++i)
+                if (kind[i] == -2) {
+                    P.dst[entries + nskip++] = (int32_t) i;
+                    if (i / k != last_t) { last_t = i / k; ++d.tail_renorm_rows; }
+                }
+            P.counts[3] = nskip;
+        }
         P.counts[0] = groups;
         P.counts[1] = entries;
         P.counts[2] = fetches;

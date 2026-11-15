@@ -1495,6 +1495,39 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
+__global__ void route_tail_renorm_kernel(float* __restrict__ w, const int32_t* __restrict__ counts,
+                                         const int32_t* __restrict__ dst, int k, int n_tok, const uint32_t* skip,
+                                         uint32_t ring) {
+    if (skip != nullptr && *skip == ring) return;   // the device planned this group: resident only, nothing skipped
+    const int e0 = counts[1], ns = counts[3];
+    for (int t = threadIdx.x; t < n_tok; t += blockDim.x) {
+        float* wt = w + (size_t) t * k;
+        bool any = false;
+        float all = 0.f, kept = 0.f;
+        for (int j = 0; j < k; ++j) {
+            bool sk = false;
+            for (int s = 0; s < ns; ++s) sk = sk || dst[e0 + s] == t * k + j;
+            all += wt[j];
+            if (sk) any = true; else kept += wt[j];
+        }
+        if (!any || !(kept > 0.f)) continue;
+        const float sc = all / kept;
+        for (int j = 0; j < k; ++j) {
+            bool sk = false;
+            for (int s = 0; s < ns; ++s) sk = sk || dst[e0 + s] == t * k + j;
+            wt[j] = sk ? 0.f : wt[j] * sc;
+        }
+    }
+}
+}  // namespace
+void route_tail_renorm(float* w, const int32_t* counts, const int32_t* dst, int k, int n_tok, const uint32_t* skip,
+                       uint32_t ring, void* stream) {
+    if (n_tok <= 0) return;
+    route_tail_renorm_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(w, counts, dst, k, n_tok, skip, ring);
+    check("route_tail_renorm");
+}
+
+namespace {
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) {

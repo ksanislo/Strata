@@ -365,7 +365,7 @@ private:
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
 /// blob is a VRAM slot or a pinned host blob read over PCIe.
 struct GpuPlanSink {
-    int32_t* counts = nullptr;             ///< [0] groups, [1] entries
+    int32_t* counts = nullptr;             ///< [0] groups, [1] entries, [3] tail-skipped entries (renorm only)
     int32_t* start = nullptr;              ///< cap + 1
     int32_t* dst = nullptr;                ///< cap: the entry's row of parts (token * k + j)
     int32_t* tok = nullptr;                ///< cap: the entry's token
@@ -611,6 +611,7 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
+    int64_t tail_renorm_rows = 0;   ///< STRATA_ROUTE_TAIL_SKIP_RENORM=1: token rows (per layer) with a skipped entry, renormalised
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// 149-cold STRATA_COLD_OVERLAP: 0 off (the CPU starts once every blob of the layer is read), 1 the blobs that
     /// must be read are read in the background while the pool computes the ready experts, each landed one computed
@@ -671,6 +672,9 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0 until the serve start-up sets the default.
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
+/// STRATA_ROUTE_TAIL_SKIP_RENORM=1: the plan lists the skipped entries (counts[3] after dst[counts[1]]) and the GPU
+/// scales each such token's kept routing weights by sum(all)/sum(kept) before the combine.  Unset: off.
+bool tail_skip_renorm();
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);

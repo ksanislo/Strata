@@ -116,6 +116,10 @@ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, 
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);
+/// STRATA_ROUTE_TAIL_SKIP_RENORM: plan entries dst[counts[1] .. +counts[3]) are tail-skipped; each of their tokens'
+/// other weights in w (n_tok, k) scale by sum(all)/sum(kept), the skipped ones become 0.  No-op when *skip == ring.
+void route_tail_renorm(float* w, const int32_t* counts, const int32_t* dst, int k, int n_tok, const uint32_t* skip,
+                       uint32_t ring, void* stream);
 
 /// Rows of the S2/S4/S8 embedding for T token ids read from DEVICE memory; out (T, n).  Bitwise `embedding_gather`.
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,

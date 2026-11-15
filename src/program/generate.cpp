@@ -1304,6 +1304,7 @@ void drive_fold(Drive& from, Drive& to) {
     add(a.offload_entries, b.offload_entries);
     add(a.tail_skipped, b.tail_skipped);
     add(a.tail_experts, b.tail_experts);
+    add(a.tail_renorm_rows, b.tail_renorm_rows);
     add(a.ms_plan, b.ms_plan);
     add(a.ms_actq, b.ms_actq);
     add(a.ms_jobs, b.ms_jobs);
@@ -10957,6 +10958,10 @@ int main(int argc, char** argv) {
                                      "lower is skipped (+10..20%% decode on 12-16 GB cards that miss experts, answers differ slightly from 0.1.41); "
                                      "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n", strata::core::tail_skip_rank(),
                              tse == nullptr ? " (default)" : "", strata::core::tail_skip_rank());
+            if (strata::core::tail_skip_renorm())
+                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP_RENORM=1 is ON: a token's kept routed weights are scaled by "
+                                     "sum(all)/sum(kept) when the tail skip drops one of its experts (rank now %d)\n",
+                             strata::core::tail_skip_rank());
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
@@ -21038,6 +21043,9 @@ int main(int argc, char** argv) {
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
+            if (strata::core::tail_skip_renorm() && drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP_RENORM, cumulative
+                std::fprintf(stderr, "strata serve: route tail skip renorm: %lld token rows renormalised since the start\n",
+                             (long long) drive.d.tail_renorm_rows);
             // the resident RAM mode, cumulative: experts read from experts.bin since the copy was made (what the plain
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
             if (src.complement_ready())
