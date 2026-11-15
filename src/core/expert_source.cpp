@@ -26,6 +26,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -4778,6 +4779,76 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+namespace {
+// STRATA_ROUTE_TAIL_SKIP_WSTATS=1 (debug): router-weight shares (w / the token's top-k sum) of the rank >= R entries,
+// by fate: 0 skipped, 1 resident (computed in VRAM), 2 missed but kept (another token of the window routes it above R)
+constexpr int kWsBins = 100, kWsRanks = 16, kWsCats = 3;
+constexpr double kWsWidth = 0.25 / kWsBins;
+struct WStats {
+    std::mutex mu;
+    double n[kWsCats] = {}, s[kWsCats] = {}, s2[kWsCats] = {};
+    double bn[kWsCats][kWsBins + 1] = {}, bs[kWsCats][kWsBins + 1] = {}, bs2[kWsCats][kWsBins + 1] = {};
+    double rn[kWsCats][kWsRanks] = {}, rs[kWsCats][kWsRanks] = {}, rs2[kWsCats][kWsRanks] = {};
+    double an[kWsRanks] = {}, as[kWsRanks] = {};   // every entry by rank (is the order the weight order?)
+    int64_t calls = 0, noweight = 0, next_print = 0;
+    int rank = 7;
+};
+WStats& wstats() { static WStats* w = new WStats(); return *w; }
+thread_local const float* t_pool_w = nullptr;
+const char* const kWsName[kWsCats] = {"skipped", "resident", "missed-kept"};
+
+void wstats_write_locked(WStats& W, const char* why) {
+    char line[1024];
+    int o = std::snprintf(line, sizeof line, "strata: route tail skip wstats (%s, rank >= %d, %lld calls, %lld unweighed):", why,
+                          W.rank, (long long) W.calls, (long long) W.noweight);
+    for (int c = 0; c < kWsCats && o < (int) sizeof line; ++c) {
+        double big = 0;
+        for (int b = (int) (0.02 / kWsWidth + 0.5); b <= kWsBins; ++b) big += W.bn[c][b];
+        o += std::snprintf(line + o, sizeof line - o, " %s %.0f mean %.4f rms %.4f >=2%% %.1f%%;", kWsName[c], W.n[c],
+                           W.n[c] > 0 ? W.s[c] / W.n[c] : 0.0, W.n[c] > 0 ? std::sqrt(W.s2[c] / W.n[c]) : 0.0,
+                           W.n[c] > 0 ? 100.0 * big / W.n[c] : 0.0);
+    }
+    std::fprintf(stderr, "%s\n", line);
+    const char* path = std::getenv("STRATA_ROUTE_TAIL_SKIP_WSTATS_FILE");
+    if (path == nullptr || path[0] == '\0') return;
+    const std::string tmp = std::string(path) + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "w");
+    if (f == nullptr) return;
+    std::fprintf(f, "# strata route tail skip wstats v1: share = w / sum(top-k w); bins of %.6f over 0..0.25, bin %d = overflow\n",
+                 kWsWidth, kWsBins);
+    std::fprintf(f, "rank %d\ncalls %lld\nnoweight %lld\n", W.rank, (long long) W.calls, (long long) W.noweight);
+    for (int c = 0; c < kWsCats; ++c) {
+        std::fprintf(f, "cat %s %.0f %.17g %.17g\n", kWsName[c], W.n[c], W.s[c], W.s2[c]);
+        for (int b = 0; b <= kWsBins; ++b)
+            if (W.bn[c][b] > 0) std::fprintf(f, "bin %s %d %.0f %.17g %.17g\n", kWsName[c], b, W.bn[c][b], W.bs[c][b], W.bs2[c][b]);
+        for (int r = 0; r < kWsRanks; ++r)
+            if (W.rn[c][r] > 0) std::fprintf(f, "rank %s %d %.0f %.17g %.17g\n", kWsName[c], r, W.rn[c][r], W.rs[c][r], W.rs2[c][r]);
+    }
+    for (int r = 0; r < kWsRanks; ++r)
+        if (W.an[r] > 0) std::fprintf(f, "rankall %d %.0f %.17g\n", r, W.an[r], W.as[r]);
+    std::fclose(f);
+    std::rename(tmp.c_str(), path);
+}
+}  // namespace
+
+bool tail_skip_wstats_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_WSTATS");
+        const bool o = v != nullptr && std::atoi(v) != 0;
+        if (o) std::atexit([] { tail_skip_wstats_report("exit"); });
+        return o;
+    }();
+    return on;
+}
+void set_pool_route_weights(const float* w) { t_pool_w = w; }
+void tail_skip_wstats_report(const char* why) {
+    if (!tail_skip_wstats_on()) return;
+    WStats& W = wstats();
+    std::unique_lock<std::mutex> lk(W.mu, std::try_to_lock);   // (at exit a stage thread may still hold it)
+    if (!lk.owns_lock() && std::strcmp(why, "exit") != 0) lk.lock();
+    if (lk.owns_lock()) wstats_write_locked(W, why);
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
@@ -4875,6 +4946,44 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 skip_d[q] = true;
                 --nmiss;
                 ++d.tail_experts;
+            }
+        }
+        if (tail_skip_wstats_on()) {
+            const float* w = t_pool_w;
+            t_pool_w = nullptr;
+            WStats& W = wstats();
+            const int R = tail_rank > 0 ? tail_rank : 7;   // skip off: every missed tail entry is "missed-kept"
+            std::lock_guard<std::mutex> lk(W.mu);
+            W.rank = R;
+            ++W.calls;
+            for (int64_t i = 0; i < n && w != nullptr; ++i) {
+                const int64_t t = i / k, r = i % k;
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert) continue;
+                double sum = 0;
+                for (int64_t j = t * k; j < (t + 1) * k; ++j)
+                    if (ids[j] >= 0 && ids[j] < d.n_expert) sum += w[j];
+                if (!(sum > 0)) continue;
+                const double sh = (double) w[i] / sum;
+                if (r < kWsRanks) { W.an[r] += 1; W.as[r] += sh; }
+                if (r < R) continue;
+                int q = 0;
+                while (q < nd && distinct[q] != first_of[i]) ++q;
+                const int c = (q < nd && skip_d[q]) ? 0
+                            : d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ? 1 : 2;
+                const int b = std::min(kWsBins, std::max(0, (int) (sh / kWsWidth)));
+                W.n[c] += 1; W.s[c] += sh; W.s2[c] += sh * sh;
+                W.bn[c][b] += 1; W.bs[c][b] += sh; W.bs2[c][b] += sh * sh;
+                if (r < kWsRanks) { W.rn[c][r] += 1; W.rs[c][r] += sh; W.rs2[c][r] += sh * sh; }
+            }
+            if (w == nullptr) ++W.noweight;
+            static const int64_t every = [] {
+                const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_WSTATS_EVERY");
+                return v != nullptr ? std::max<int64_t>(1, std::atoll(v)) : (int64_t) 20000;
+            }();
+            if ((int64_t) W.n[0] >= W.next_print) {
+                if (W.next_print > 0) wstats_write_locked(W, "periodic");
+                W.next_print = (int64_t) W.n[0] + every;
             }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share

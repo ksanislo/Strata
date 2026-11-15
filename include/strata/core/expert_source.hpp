@@ -671,6 +671,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0 until the serve start-up sets the default.
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
+/// STRATA_ROUTE_TAIL_SKIP_WSTATS=1 (debug, inert unset): the tail entries' router-weight shares, histogrammed by fate.
+/// The verifier hands this thread's next window weights (n_tok * k, host-visible) beside its pool call.
+bool tail_skip_wstats_on();
+void set_pool_route_weights(const float* w);
+void tail_skip_wstats_report(const char* why);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
