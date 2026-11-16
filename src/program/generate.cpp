@@ -16907,7 +16907,8 @@ int main(int argc, char** argv) {
                 // a request reads its prompt through every stage: the groups in flight finish first
                 // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below; STRATA_SLOT_ADMIT: not for a
                 // prompt read beside the slots)
-                if (piped && line.rfind("BSTOP ", 0) != 0 && !adm_direct &&
+                const bool tg_line_now = tg_on && (line.rfind("SET ", 0) == 0 || line == "TOGGLES");   // (no drain for these)
+                if (piped && line.rfind("BSTOP ", 0) != 0 && !adm_direct && !tg_line_now &&
                     !(pipe_byield_nodrain_env() && line.rfind("BYIELD", 0) == 0)) {
                     const int in_flight = trace ? (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) {
                                                       return G.inflight; }) : 0;
