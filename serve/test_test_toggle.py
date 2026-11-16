@@ -72,8 +72,11 @@ class EngineLines(unittest.TestCase):
         e = engine(["TOGGLE STRATA_SELECT_SM75 1 0 req=1\n"])
         e._toggles.put("TOGGLE STRATA_MMQ_KTAIL 0 1 req=0\n")      # a late answer to a timed-out call
         self.assertEqual(e.toggle("SELECT_SM75", 0)["name"], "STRATA_SELECT_SM75")
+        e = engine([])
         with self.assertRaises(TimeoutError):
-            engine([]).toggle("SELECT_SM75", 1, timeout=0.05)
+            e.toggle("SELECT_SM75", 1, timeout=0.05)
+        with self.assertRaisesRegex(ValueError, "timed out"):      # the load is tainted: no further arms
+            e.toggle("SELECT_SM75", 0)
         with self.assertRaises(EngineDied):
             engine([None]).toggle("SELECT_SM75", 1)
 

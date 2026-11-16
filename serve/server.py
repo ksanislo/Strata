@@ -1302,6 +1302,7 @@ class StrataEngine:
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self._toggles = queue.Queue()                   # TOGGLE lines (STRATA_TEST_TOGGLE=1: toggle())
         self._toggle_lock = threading.Lock()
+        self._toggle_lost = None                        # a timed-out SET: it may still apply, so no more toggles
         self.estats = EngineStats()                     # /metrics' engine-wide figures, counted by the pump
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
@@ -1597,6 +1598,9 @@ class StrataEngine:
         TimeoutError: no quiet point in time."""
         if not (self.info or {}).get("toggle"):
             raise ValueError("the engine was not started with STRATA_TEST_TOGGLE=1")
+        if self.__dict__.get("_toggle_lost"):
+            raise ValueError(f"an earlier SET ({self._toggle_lost}) timed out and may apply later: this load's arms "
+                             "are not trustworthy; restart the engine")
         if not self.alive():
             raise EngineDied("the engine is not running")
         want = None
@@ -1607,8 +1611,10 @@ class StrataEngine:
             if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value) or " " in str(value):
                 raise ValueError("value: an int (STRATA_BF16_TC_SKIP also takes its words, e.g. indexer,router)")
         with self._toggle_lock:
-            while not self._toggles.empty():           # (a timed-out call's late answer)
-                self._toggles.get_nowait()
+            while not self._toggles.empty():           # (an answer nobody asked for: say so)
+                late = self._toggles.get_nowait()
+                if late:
+                    print(f"[strata] WARNING: test toggle: an unrequested answer: {late.strip()}", flush=True)
             try:
                 with self.wlock:
                     self.proc.stdin.write("TOGGLES\n" if want is None else f"SET {want} {value}\n")
@@ -1620,7 +1626,12 @@ class StrataEngine:
                 try:
                     line = self._toggles.get(timeout=max(0.01, end - time.monotonic()))
                 except queue.Empty:
-                    raise TimeoutError(f"no quiet point in {timeout:.0f} s (a request still running?)") from None
+                    if want is not None:                # the engine keeps the SET and applies it at a later quiet point
+                        self._toggle_lost = f"{want} {value}"
+                        print(f"[strata] WARNING: test toggle: SET {want} {value} timed out; it may still apply - "
+                              "further toggles are refused until the engine restarts", flush=True)
+                    raise TimeoutError(f"no quiet point in {timeout:.0f} s (a request still running?); the SET may "
+                                       "still apply - restart the engine before measuring") from None
                 if line is None:
                     raise EngineDied("the engine ended")
                 f = line.split()
