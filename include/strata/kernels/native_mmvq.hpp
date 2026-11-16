@@ -121,6 +121,13 @@ void native_q8_0_turing_tune(int force, int rows, int min_out);
 bool native_q8_0_turing_takes(int n_in, int n_out, int ncols);
 /// STRATA_SM75_Q8G_CHECK=1|2 (debug): per device, the calls checked against the default kernel and the outputs that differ.
 void native_q8_0_turing_report();
+/// STRATA_Q8_ROWS_SM75=1 (opt-in, Turing): Q8_0 calls of 1-8 columns on row kernels over the GGUF layout (no extra VRAM),
+/// bitwise the default kernel's outputs; variant tables by n_out class in q8_rows_sm75.cuh. Taken before STRATA_SM75_Q8G.
+/// Tests: force -1 = the env switch, 0 off, 1 on (any CUDA card); a table nullptr = the env's. The variant is '0' when
+/// the call is not taken. STRATA_Q8_ROWS_SM75_CHECK=1|2: report as for STRATA_SM75_Q8G_CHECK.
+void native_q8_0_rows_tune(int force, const char* small, const char* mid, const char* head);
+char native_q8_0_rows_variant(int n_in, int n_out, int ncols);
+void native_q8_0_rows_report();
 
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is

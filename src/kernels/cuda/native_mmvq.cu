@@ -3062,6 +3062,7 @@ void q8g_report() {}
 bool q8g_takes(int, int, int) { return false; }
 bool q8g_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 #endif
+#include "q8_rows_sm75.cuh"   // STRATA_Q8_ROWS_SM75
 }  // namespace
 
 template<int NCOLS>
@@ -3084,6 +3085,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return false;
     const auto& reg = q8_packed_registry();
     if (reg.count(w1) || reg.count(w2)) return false;
+    if (q8r_pair(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream)) return true;   // STRATA_Q8_ROWS_SM75, split layout
+    if (q8r_variant(n_in, n_out, ncols) != '0') return false;   // its rows layout: two calls
     if (q8g_takes(n_in, n_out, ncols)) return false;   // STRATA_SM75_Q8G: the two calls take the Turing kernel
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
@@ -3105,6 +3108,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    if (q8r_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;         // STRATA_Q8_ROWS_SM75=1
     if (q8g_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;         // STRATA_SM75_Q8G=1
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -3120,6 +3124,18 @@ void native_q8_0_turing_tune(int force, int rows, int min_out) {
 }
 bool native_q8_0_turing_takes(int n_in, int n_out, int ncols) { return q8g_takes(n_in, n_out, ncols); }
 void native_q8_0_turing_report() { q8g_report(); }
+
+void native_q8_0_rows_tune(int force, const char* small, const char* mid, const char* head) {
+#if !defined(__HIPCC__)
+    g_q8r_force = force;
+    const char* t[3] = {small, mid, head};
+    for (int i = 0; i < 3; ++i) g_q8r_tab[i] = t[i] != nullptr ? t[i] : "";
+#else
+    (void) force; (void) small; (void) mid; (void) head;
+#endif
+}
+char native_q8_0_rows_variant(int n_in, int n_out, int ncols) { return q8r_variant(n_in, n_out, ncols); }
+void native_q8_0_rows_report() { q8r_report(); }
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {

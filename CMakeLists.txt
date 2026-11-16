@@ -2291,6 +2291,12 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(q8_gemv_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q8_gemv_bench PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
     if(STRATA_ENABLE_CUDA)
+      # STRATA_Q8_ROWS_SM75: parity (bitwise vs the default Q8_0 kernels) and the per-shape variant sweep
+      add_executable(q8_rows_bench src/kernels/q8_rows_bench.cpp)
+      target_include_directories(q8_rows_bench PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(q8_rows_bench PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
+    endif()
+    if(STRATA_ENABLE_CUDA)
       # EXPDEC (docs/EXPERTDEC.md): the grouped experts' default kernels against STRATA_EXPDEC=1 at T = 1..4, bit for bit
       # and in microseconds, on synthetic blobs read cold from DRAM
       add_executable(expdec_bench EXCLUDE_FROM_ALL src/kernels/expdec_bench.cpp)

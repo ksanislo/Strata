@@ -21035,6 +21035,7 @@ int main(int argc, char** argv) {
                              (long long) req_hits, (long long) req_look, off);
             }
             strata::kernels::native_q8_0_turing_report();   // STRATA_SM75_Q8G_CHECK, cumulative
+            strata::kernels::native_q8_0_rows_report();     // STRATA_Q8_ROWS_SM75_CHECK, cumulative
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
