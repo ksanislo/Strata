@@ -617,12 +617,13 @@ int main() {
         }
         const Shape other[] = {{GGML_TYPE_IQ2_XXS, 1280, 2560, "gate/up"}, {GGML_TYPE_IQ2_XS, 1280, 2560, "gate/up"},
                                {GGML_TYPE_IQ2_S, 1280, 2560, "gate/up"},   {GGML_TYPE_IQ3_XXS, 1280, 2560, "gate/up"},
-                               {GGML_TYPE_IQ4_XS, 1280, 2560, "gate/up"},  {GGML_TYPE_Q8_0, 1280, 2560, "gate/up"},
+                               {GGML_TYPE_IQ4_XS, 1280, 2560, "gate/up"},
                                {GGML_TYPE_IQ4_NL, 1280, 2560, "gate/up"},  {GGML_TYPE_Q2_0, 2560, 640, "down"},
                                {GGML_TYPE_Q5_K, 1280, 2560, "gate/up"},    {GGML_TYPE_Q6_K, 1280, 2560, "gate/up"},
                                {GGML_TYPE_Q5_1, 1280, 2560, "gate/up"}};
-        // the K-quant experts' main shapes (UD-Q4_K_XL: Q4_K gate/up, Q5_1 down), fully
-        const Shape kq_shapes[] = {{GGML_TYPE_Q4_K, 1280, 2560, "gate/up"}, {GGML_TYPE_Q5_1, 2560, 640, "down"}};
+        // the K-quant experts' main shapes (UD-Q4_K_XL: Q4_K gate/up, Q5_1 down) and the Q8_0 pack's gate/up, fully
+        const Shape kq_shapes[] = {{GGML_TYPE_Q4_K, 1280, 2560, "gate/up"}, {GGML_TYPE_Q5_1, 2560, 640, "down"},
+                                   {GGML_TYPE_Q8_0, 1280, 2560, "gate/up"}};
         for (const Shape& sh : kq_shapes) {
             if (!tab_expected(sh.t)) continue;
             if (!mmq::tab_fits((int) sh.t, sh.rows) || mmq::overread_bytes((int) sh.t, sh.cols) > mmq::kSlotGuard) {
@@ -646,7 +647,8 @@ int main() {
         const int f0 = g_fail, c0 = g_cases;
         for (const Pair pr : {Pair{GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}, Pair{GGML_TYPE_IQ3_S, GGML_TYPE_Q8_0},
                               Pair{GGML_TYPE_Q4_K, GGML_TYPE_Q5_1}, Pair{GGML_TYPE_Q4_K, GGML_TYPE_Q8_0},
-                              Pair{GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}}) {
+                              Pair{GGML_TYPE_Q5_K, GGML_TYPE_Q8_0},
+                              Pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}}) {
             if (!tab_expected(pr.gu) || !tab_expected(pr.d)) continue;
             for (int gg = 0; gg < 2; ++gg) {
                 const bool group_gather = gg == 1;
