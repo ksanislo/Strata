@@ -6,6 +6,9 @@
 // against an FP64 reference on sampled tokens (the fused one must be as close to it as cuBLAS).
 //   gr_upmix_parity            the checks (T = 1 .. 32768)
 //   gr_upmix_parity --bench    and the timings of the pair and the fused kernel at T = 2048 / 8192 / 32768
+//   gr_upmix_parity --sweep    and a bitwise sweep of T = 64 .. 8192 (step 64)
+// On sm_75 it checks gr_upmix_sm75 (STRATA_UPMIX_SM75) against the STRATA_BF16_TC pair (FP16 GEMM + gr_mix_r; the test
+// sets STRATA_BF16_TC=1), plus inputs with FP16-overflowing and FP16-subnormal values (the conversion's clamp/rounding).
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 
@@ -15,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -23,6 +27,13 @@
 namespace {
 
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+bool g_sm75 = false;   // the card is sm_75: gr_upmix_sm75 is the fused kernel under test
+
+bool upmix(const uint16_t* lo16, const uint16_t* wu, const float* R, const float* rs, const float* w, float* mixed,
+           uint16_t* bf, uint16_t* h, int64_t T, cudaStream_t st) {
+    return g_sm75 ? strata::prefill::gr_upmix_sm75(lo16, wu, R, rs, w, mixed, bf, h, T, st)
+                  : strata::prefill::gr_upmix(lo16, wu, R, rs, w, mixed, bf, h, T, st);
+}
 
 uint16_t to_bf16(float f) {
     uint32_t u;
@@ -52,7 +63,7 @@ struct Inputs {
     std::vector<float> R, rs, w;
     uint16_t *d_lo16, *d_wu;
     float *d_R, *d_rs, *d_w;
-    Inputs(int64_t t, uint32_t seed) : T(t) {
+    Inputs(int64_t t, uint32_t seed, bool edge = false) : T(t) {
         std::mt19937 g(seed);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         lo16.resize((size_t) T * LR);
@@ -65,6 +76,15 @@ struct Inputs {
         for (auto& x : rs) x = 0.2f + 0.3f * std::fabs(nd(g));
         w.resize(D);
         for (auto& x : w) x = 1.0f + 0.1f * nd(g);
+        if (edge) {   // ~1 % of the operands beyond FP16's range (clamped to 65504) or in its subnormal band (rounded)
+            std::uniform_int_distribution<int> pick(0, 199);
+            for (auto* v : {&lo16, &wu})
+                for (auto& x : *v) {
+                    const int k = pick(g);
+                    if (k == 0) x = to_bf16((nd(g) < 0 ? -1.0f : 1.0f) * 70000.0f * (1.0f + std::fabs(nd(g))));
+                    else if (k == 1) x = to_bf16(nd(g) * 3.0e-6f);
+                }
+        }
         d_lo16 = dalloc<uint16_t>(lo16.size());
         d_wu = dalloc<uint16_t>(wu.size());
         d_R = dalloc<float>(R.size());
@@ -104,13 +124,14 @@ double exact_mixed(const Inputs& in, int64_t t, int d) {
     return s / HC;
 }
 
-int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, uint32_t seed) {
-    Inputs in(T, seed);
+int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, uint32_t seed, bool edge = false,
+          bool quiet = false, int* bitwise = nullptr) {
+    Inputs in(T, seed, edge);
     Outputs ref(T), got(T);
     gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
     strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, ref.mixed, ref.bf, T, st, ref.h);
-    if (!strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, got.mixed, got.bf, got.h, T, st)) {
-        std::printf("FAIL T=%lld: gr_upmix refused (needs CUDA sm_80+)\n", (long long) T);
+    if (!upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, got.mixed, got.bf, got.h, T, st)) {
+        std::printf("FAIL T=%lld: the fused kernel refused\n", (long long) T);
         return 1;
     }
     if (!ck(cudaStreamSynchronize(st), "run")) return 1;
@@ -147,10 +168,14 @@ int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, u
         }
     }
     const double rel = md / std::max(mv, 1e-30);
-    const bool bad = nonfinite != 0 || rel > 1e-5 || eb > 2.0 * ea + 1e-6 * ev;
-    std::printf("%s T=%-6lld %s mixed max |diff| / max |value| %.2e, BF16 / FP16 images differing %.4f%% / %.4f%%; "
+    // (edge inputs: the FP16 clamp moves both paths off FP64 alike, so only the pair is the reference)
+    const bool bad = nonfinite != 0 || rel > 1e-5 || (!edge && eb > 2.0 * ea + 1e-6 * ev);
+    const bool bits = bit_diff == 0 && bf_diff == 0 && h_diff == 0;
+    if (bitwise) *bitwise = bits;
+    if (quiet && !bad) return 0;
+    std::printf("%s T=%-6lld%s %s mixed max |diff| / max |value| %.2e, BF16 / FP16 images differing %.4f%% / %.4f%%; "
                 "vs FP64 (sampled): cuBLAS + mix %.2e, fused %.2e\n", bad ? "FAIL" : "ok  ", (long long) T,
-                bit_diff == 0 && bf_diff == 0 && h_diff == 0 ? "bitwise " : "        ", rel,
+                edge ? " edge" : "", bits ? "bitwise " : "        ", rel,
                 100.0 * (double) bf_diff / (double) n, 100.0 * (double) h_diff / (double) n, ea / ev, eb / ev);
     return bad ? 1 : 0;
 }
@@ -172,7 +197,7 @@ void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T) 
         for (int k = 0; k < 2; ++k) {
             if ((k == 0) == fused_first) {
                 cudaEventRecord(e0, st);
-                strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, o.mixed, o.bf, o.h, T, st);
+                upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, o.mixed, o.bf, o.h, T, st);
                 cudaEventRecord(e1, st);
                 cudaEventSynchronize(e1);
                 float ms;
@@ -208,15 +233,25 @@ void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T) 
 }  // namespace
 
 int main(int argc, char** argv) {
-    {   // the fused read is sm_80+ (cp.async, BF16 mma): an older card has nothing to compare
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    {   // the fused read is sm_80+ (cp.async, BF16 mma), or sm_75 (gr_upmix_sm75): other cards have nothing to compare
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
             std::printf("gr_upmix_parity: no CUDA device, skipped\n");
             return 77;
         }
-        if (major < 8) { std::printf("gr_upmix_parity: sm_%d0, the fused read needs sm_80+: skipped\n", major); return 77; }
+        g_sm75 = major == 7 && minor == 5;
+        if (major < 8 && !g_sm75) { std::printf("gr_upmix_parity: sm_%d%d, the fused read needs sm_75 or sm_80+: skipped\n", major, minor); return 77; }
+        if (g_sm75) {   // the reference pair is the STRATA_BF16_TC FP16 GEMM (read once, at the first BF16 GEMM)
+            setenv("STRATA_BF16_TC", "1", 1);
+            std::printf("gr_upmix_parity: sm_75 - gr_upmix_sm75 vs the STRATA_BF16_TC pair (FP16 GEMM + gr_mix_r)\n");
+        }
     }
-    const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+    bool do_bench = false, do_sweep = false;
+    for (int i = 1; i < argc; ++i) {
+        do_bench |= std::string(argv[i]) == "--bench";
+        do_sweep |= std::string(argv[i]) == "--sweep";
+    }
     cudaStream_t st = nullptr;
     if (!ck(cudaStreamCreate(&st), "stream")) return 1;
     strata::prefill::Gemm gm;
@@ -226,7 +261,22 @@ int main(int argc, char** argv) {
     float* gated = dalloc<float>((size_t) Tmax * D);
     int fails = 0;
     uint32_t seed = 101;
-    for (const int64_t T : {1, 7, 16, 31, 32, 33, 48, 63, 64, 65, 96, 126, 127, 128, 129, 600, 1000, 2048, 4099, 8192, 32768}) fails += check(gm, st, gated, T, seed++);
+    for (const int64_t T : {1, 7, 16, 31, 32, 33, 48, 63, 64, 65, 96, 126, 127, 128, 129, 600, 1000, 1536, 2048, 4096,
+                            4099, 6144, 8192, 32768}) fails += check(gm, st, gated, T, seed++);
+    if (g_sm75)
+        for (const int64_t T : {64, 1000, 8192}) fails += check(gm, st, gated, T, seed++, true);
+    if (do_sweep) {   // which chunk sizes are bitwise (cuBLAS picks its kernel by T)
+        int nb = 0, nt = 0;
+        std::string notb;
+        for (int64_t T = 64; T <= 8192; T += 64) {
+            int b = 0;
+            fails += check(gm, st, gated, T, seed++, false, true, &b);
+            ++nt; nb += b;
+            if (!b) notb += " " + std::to_string(T);
+        }
+        std::printf("sweep T = 64 .. 8192 step 64: %d of %d bitwise%s%s\n", nb, nt, notb.empty() ? "" : "; not bitwise:",
+                    notb.c_str());
+    }
     if (do_bench) {
         std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
         for (const int64_t T : {2048, 8192, 32768}) bench(gm, st, gated, T);

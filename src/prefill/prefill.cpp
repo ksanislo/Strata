@@ -480,6 +480,16 @@ inline int64_t hc_upmix_min_t() {
     return 33;
 #endif
 }
+// STRATA_UPMIX_SM75=1 (opt-in, Turing): the fused read as gr_upmix_sm75, only where the up GEMM takes the STRATA_BF16_TC
+// FP16 path (its operands and K order), on chunks of STRATA_UPMIX_SM75_MIN_T+ tokens (default 64)
+inline bool upmix_sm75() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_UPMIX_SM75"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline int64_t upmix_sm75_min_t() {
+    static const int64_t v = [] { const char* e = std::getenv("STRATA_UPMIX_SM75_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
+    return v;
+}
 inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write + control vector + the next half's norm in one pass
 // over R (gr_write_cvec_norm_rs; bitwise the gr_write + cvec_apply + gr_norm_rs it replaces)
@@ -3452,7 +3462,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 bool upmixed = false;
-                if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                // 1: gr_upmix (STRATA_HC_UPMIX), 2: gr_upmix_sm75 (STRATA_UPMIX_SM75, where the up GEMM is the FP16 path)
+                const int um = hc_upmix() ? 1 : upmix_sm75() && m.gemm.bf16_converts_x() && !(bf16_tc_skip() & kTcHc) ? 2 : 0;
+                const auto run_upmix = [&] {
+                    return um == 1 ? gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                              m.mixed, m.mixed_bf, m.mixed_h, T, m.cs)
+                                   : gr_upmix_sm75(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                                   m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                };
+                if (wu->q8_scale == nullptr && um != 0 && T >= std::max(pf_switch_min_t(), um == 2 ? upmix_sm75_min_t() : hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
                     if (checks > 0) {   // the default pair first, kept for the comparison
@@ -3461,21 +3479,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                         std::vector<float> ref((size_t) T * N), got((size_t) T * N);
                         cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                        upmixed = run_upmix();
                         cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
                         double e2 = 0, r2 = 0, emax = 0;
+                        size_t ndiff = 0;
                         for (size_t i = 0; i < ref.size(); ++i) {
                             const double dd = (double) got[i] - ref[i];
                             e2 += dd * dd; r2 += (double) ref[i] * ref[i]; emax = std::max(emax, std::fabs(dd));
+                            ndiff += std::memcmp(&got[i], &ref[i], 4) != 0;
                         }
                         std::fprintf(stderr, "strata: STRATA_HC_UPMIX_CHECK layer %lld half %d T %lld: mixed rel RMS %.3e, "
-                                     "max |diff| %.3e (%s)\n", (long long) l, half, (long long) T,
-                                     std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
+                                     "max |diff| %.3e, %zu of %zu differ (%s)\n", (long long) l, half, (long long) T,
+                                     std::sqrt(e2 / std::max(r2, 1e-30)), emax, ndiff, ref.size(),
+                                     !upmixed ? "upmix refused" : um == 2 ? "upmix sm75" : "upmix");
                     } else {
-                        upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                        upmixed = run_upmix();
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
