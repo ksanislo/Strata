@@ -11,6 +11,7 @@
 #endif
 
 #include "strata/prefill/mmq_kq_abi.hpp"
+#include "strata/core/test_toggle.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -798,13 +799,22 @@ void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails
 }
 
 bool swiglu_q8_requested() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MMQ_SWIGLU_Q8");
-        const bool r = v != nullptr && std::atoi(v) != 0;
-        if (r) std::fprintf(stderr, "strata: prompt MMQ fuses SwiGLU into the down product's q8_1 quantize (STRATA_MMQ_SWIGLU_Q8=1)\n");
-        return r;
+    static const bool said = [] {
+        if (strata::core::tog::mmq_swiglu_q8.load() != 0)
+            std::fprintf(stderr, "strata: prompt MMQ fuses SwiGLU into the down product's q8_1 quantize (STRATA_MMQ_SWIGLU_Q8=1)\n");
+        return true;
     }();
-    return on;
+    (void) said;
+    return strata::core::tog::mmq_swiglu_q8.get() != 0;   // (test_toggle.hpp)
+}
+
+int ktail_toggle(int v) {
+#if defined(STRATA_MMQ_KQUANTS) && defined(STRATA_KQ_DSO)
+    return kq::tab_ktail(v);
+#else
+    (void) v;
+    return -1;
+#endif
 }
 
 bool swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_ff, bool interleaved, const int32_t* bounds,

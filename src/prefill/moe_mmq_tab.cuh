@@ -185,14 +185,8 @@ static __device__ __forceinline__ void tab_process_tile(
                                                          kb0_start, kb0_stop);
     }
 }
-// STRATA_MMQ_KTAIL=1, read once per library; the launcher logs once when a product actually has the skipped half
-inline bool tab_ktail_requested() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MMQ_KTAIL");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return on;
-}
+// STRATA_MMQ_KTAIL=1 (tab_ktail_flag, moe_mmq_tab.hpp); the launcher logs once when a product actually has the skipped half
+inline bool tab_ktail_requested() { return tab_ktail_flag().load(std::memory_order_relaxed) != 0; }
 inline void tab_ktail_log(const char* type, int64_t k, int blocks, int padded) {
     static bool logged = false;   // once per library (the first product it applies to), not per type and J
     if (logged) return;

@@ -33,6 +33,7 @@ struct Lib {
     // STRATA_MMQ_DIRECT=1: strata_kq_tab, opened with this library (null: no pointer table for these types)
     strata_kq_tab_has_fn tab_has = nullptr;
     strata_kq_tab_run_fn tab_run = nullptr;
+    strata_kq_tab_ktail_fn tab_ktail = nullptr;   // optional (STRATA_TEST_TOGGLE)
 };
 
 std::string own_folder() {
@@ -102,6 +103,7 @@ void open_tab(Lib& L, int n_dev) {
     cudaSetDevice(cur);
     L.tab_has = has;
     L.tab_run = run;
+    L.tab_ktail = (strata_kq_tab_ktail_fn) sym(h, "strata_kq_tab_ktail");
     std::fprintf(stderr, "strata: pointer-table K-quant prompt kernels from %s (STRATA_MMQ_DIRECT=%d)\n", path.c_str(),
                  direct_mode());
 }
@@ -176,5 +178,7 @@ int tab_run(int type, const void* args, const void* const* ptrs, void* stream) {
     cudaGetDevice(&dev);
     return available() && lib().tab_run != nullptr ? lib().tab_run(dev, type, args, ptrs, stream) : -1;
 }
+
+int tab_ktail(int v) { return available() && lib().tab_ktail != nullptr ? lib().tab_ktail(v) : -1; }
 
 }  // namespace strata::prefill::mmq::kq

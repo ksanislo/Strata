@@ -1,6 +1,7 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
+#include "strata/core/test_toggle.hpp"
 #include "strata/core/geometry.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -2005,7 +2006,7 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
 // eight per SM, 1..16 tiles).  False (the caller's kernels) when off or on an older card.
 static bool block_scores_sm75(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, float* scores, cudaStream_t stream, int64_t active_blocks) {
-    static const bool on = [] { const char* v = std::getenv("STRATA_SELECT_SM75"); return v != nullptr && v[0] == '1'; }();
+    const bool on = strata::core::tog::select_sm75.get() != 0;   // (test_toggle.hpp)
     if (!on) return false;
     static int ok[64] = {};   // 0 unknown, else the SM count (-1: no)
     int dev = 0;

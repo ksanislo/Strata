@@ -4,6 +4,7 @@
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
+#include "strata/core/test_toggle.hpp"
 
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
@@ -822,10 +823,7 @@ int current_cc() {
 }
 // 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
-    static const int forced = [] {
-        const char* v = std::getenv("STRATA_BF16_TC");
-        return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
-    }();
+    const int forced = strata::core::tog::bf16_tc.get();   // (test_toggle.hpp)
     const int cc = current_cc();
     if (forced == 2 && cc > 0) return 1;   // a test mode: the FP16 path on any card (gemm_bf16_parity on sm_80+)
     if (cc <= 0 || cc >= 80) return 0;

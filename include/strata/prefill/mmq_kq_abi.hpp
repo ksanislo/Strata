@@ -27,6 +27,8 @@ typedef int (*strata_kq_run_fn)(int device, int ggml_type, const void* mmq_args,
 // instance for the type (or no such device), > 0 = the cudaError_t of the launch (disjoint from the other codes)
 typedef int (*strata_kq_tab_has_fn)(int ggml_type);
 typedef int (*strata_kq_tab_run_fn)(int device, int ggml_type, const void* mmq_args, const void* const* ptrs, void* stream);
+// optional (no ABI bump; absent in older libraries): STRATA_MMQ_KTAIL's flag, v < 0 asks -> the value before
+typedef int (*strata_kq_tab_ktail_fn)(int v);
 }
 
 // the engine's side (src/prefill/mmq_kq_loader.cpp)
@@ -44,4 +46,6 @@ int abi_args_size();
 bool tab_has(int ggml_type);
 /// One pointer-table product (expert z at ptrs[z], 16 entries): the codes of strata_kq_tab_run_fn.
 int tab_run(int ggml_type, const void* mmq_args, const void* const* ptrs, void* stream);
+/// STRATA_TEST_TOGGLE: strata_kq_tab's STRATA_MMQ_KTAIL (v < 0 asks) -> the value before; -1 when not open / no setter.
+int tab_ktail(int v);
 }  // namespace strata::prefill::mmq::kq

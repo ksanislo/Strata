@@ -5,7 +5,19 @@
 
 #include "mmq.cuh"
 
+#include <atomic>
+#include <cstdlib>
+
 namespace strata::prefill::mmq {
+
+/// STRATA_MMQ_KTAIL=1, read once per library; strata_kq_tab_ktail (STRATA_TEST_TOGGLE) changes it between prompt reads.
+inline std::atomic<int>& tab_ktail_flag() {
+    static std::atomic<int> on{[] {
+        const char* v = std::getenv("STRATA_MMQ_KTAIL");
+        return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
+    }()};
+    return on;
+}
 
 /// Expert z's weight matrix starts at p[z] (z < the launch's nchannels <= 16).
 struct mmq_x_tab {

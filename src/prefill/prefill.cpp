@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/test_toggle.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -96,6 +97,7 @@ size_t overread_bytes(int, int64_t) { return 0; }
 bool whole_tiles(int, int64_t, int) { return false; }
 int direct_mode() { return 0; }
 size_t direct_slot_guard() { return 0; }
+int ktail_toggle(int) { return -1; }
 void prep_group(const GuardTab&, size_t, void*, void*, size_t, void*) {}
 }  // namespace strata::prefill::mmq
 #endif
@@ -359,20 +361,18 @@ inline bool bf16x2(bool f16_io) { return bf16x2_mode(f16_io) != 0; }
 // keep cuBLAS's BF16 GEMM under STRATA_BF16_TC, so the selections they feed see the default path's sums
 enum : unsigned { kTcIndexer = 1, kTcRouter = 2, kTcSsm = 4, kTcHc = 8, kTcPle = 16 };
 unsigned bf16_tc_skip() {
-    static const unsigned m = [] {
-        unsigned r = 0;
-        const char* e = std::getenv("STRATA_BF16_TC_SKIP");
-        const std::string v = e ? e : "";
-        for (const auto& [word, bit] : {std::pair<const char*, unsigned>{"indexer", kTcIndexer}, {"router", kTcRouter},
-                                         {"ssm", kTcSsm}, {"hc", kTcHc}, {"ple", kTcPle}})
-            if (v.find(word) != std::string::npos) r |= bit;
-        if (const char* i = std::getenv("STRATA_BF16_TC_SKIP_INDEXER"); i && std::atoi(i) != 0) r |= kTcIndexer;
+    namespace tg = strata::core::tog;
+    static_assert((int) kTcIndexer == tg::kTcIndexer && (int) kTcRouter == tg::kTcRouter && (int) kTcSsm == tg::kTcSsm &&
+                  (int) kTcHc == tg::kTcHc && (int) kTcPle == tg::kTcPle, "test_toggle.hpp parses the same bits");
+    static const bool said = [] {
+        const unsigned r = (unsigned) strata::core::tog::bf16_tc_skip.load();
         if (r != 0)
             std::fprintf(stderr, "strata: STRATA_BF16_TC_SKIP: %s%s%s%s%skeep cuBLAS's BF16 GEMM\n", r & kTcIndexer ? "indexer " : "",
                          r & kTcRouter ? "router " : "", r & kTcSsm ? "ssm " : "", r & kTcHc ? "hc " : "", r & kTcPle ? "ple " : "");
-        return r;
+        return true;
     }();
-    return m;
+    (void) said;
+    return (unsigned) strata::core::tog::bf16_tc_skip.get();   // (test_toggle.hpp)
 }
 unsigned bf16_tc_class(const std::string& name) {
     if (name.find("indexer.") != std::string::npos) return kTcIndexer;
@@ -4750,7 +4750,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_MMQ_DIRECT=1: a resident expert with guard room in its slot is not gathered - the
                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
                         // gathered at compact positions c = 0..ns-1 of the group buffers, as before (same bytes)
-                        const bool direct = use_mmq && lay.native && m.cache && mmq_plan().direct[(size_t) l] && !wmma_l;
+                        const bool direct = use_mmq && lay.native && m.cache && mmq_plan().direct[(size_t) l] && !wmma_l &&
+                                                  strata::core::tog::mmq_direct.get() != 0;   // (test_toggle.hpp)
                         mmq::WeightTab tgu, td;
                         mmq::GuardTab gd;
                         int ns = 0;

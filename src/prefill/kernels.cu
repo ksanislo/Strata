@@ -1,6 +1,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/core/test_toggle.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -848,10 +849,11 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // layer split can mix cards).
 // STRATA_GDN_KEYHEAD=1 also takes it on sm_75 (plain copies instead of cp.async; same bits, A/B until measured).
 bool gdn_keyhead_ok() {
-    static const int env = [] { const char* v = std::getenv("STRATA_GDN_KEYHEAD"); return v != nullptr ? std::atoi(v) : -1; }();
+    const int env = strata::core::tog::gdn_keyhead.get();   // (test_toggle.hpp)
     if (env == 0) return false;
     const int min_major = env == 1 ? 7 : 8;
-    static int known[64] = {};   // per device: 0 not asked yet, 1 yes, 2 no
+    static int known_mj[2][64] = {};   // per floor (7, 8) and device: 0 not asked yet, 1 yes, 2 no
+    int* const known = known_mj[min_major == 7 ? 0 : 1];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (known[dev] == 0) {

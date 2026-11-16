@@ -107,6 +107,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/test_toggle.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
@@ -12183,6 +12184,7 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
+        if (strata::core::tog::enabled()) std::printf("INFO toggle=1\n");   // (STRATA_TEST_TOGGLE: SET lines taken)
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
@@ -16806,7 +16808,74 @@ int main(int argc, char** argv) {
             });
         struct ReliefOff { ~ReliefOff() { strata::core::set_vram_relief(nullptr); } } relief_off;
         for (size_t k = 0; eslots_on && k < bslot_ss.size(); ++k) vram_floor(k);   // the floor before the first window
+        // STRATA_TEST_TOGGLE=1 (tests): `SET <NAME> <value>` waits for a quiet point (no slot decoding, no window in
+        // flight, no prompt read running or held: between requests), then `TOGGLE NAME old new req=N` (test_toggle.hpp)
+        namespace tog = strata::core::tog;
+        const bool tg_on = tog::enabled();
+        tog::Pending tg_wait;
+        long long tg_reqs = 0;
+        const auto tg_now = [] { return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count(); };
+        const auto tg_quiet = [&] {
+            tog::Busy b;
+            b.decoding = batch_on();
+            b.pipe = piped && pipe_inflight();
+            b.held = !cy_held.empty();
+            b.reading = in_prompt_read || conc_serving || adm_reading >= 0;
+            for (size_t i = 0; i < bs.size(); ++i) b.reading = b.reading || bs[i].reading || adm_queued[i] || adm_paused[i];
+            return tog::quiet(b);
+        };
+        const auto tg_apply = [&](const std::string& name, int v, double t0) {
+            int old = 0;
+            std::string err;
+            const tog::Rule* r = tog::find(name);
+            if (r == nullptr) err = tog::refused_why(name);
+            else if (old = r->knob->get(); tog::check(*r, v, r->knob->load(), err)) {
+                if (r->knob == &tog::mmq_direct && v != 0 && strata::prefill::mmq::direct_mode() != 1)
+                    err = "not planned at load (needs STRATA_MMQ_DIRECT=1 and the pointer-table MMQ)";
+                if (err.empty() && r->knob == &tog::mmq_ktail) {
+                    const int was = strata::prefill::mmq::ktail_toggle(v);
+                    if (was < 0) err = "strata_kq_tab not open or without strata_kq_tab_ktail (STRATA_MMQ_DIRECT=1|2 at load)";
+                    else old = was;
+                }
+                if (err.empty()) r->knob->set(v);
+            }
+            const std::string at = "req=" + std::to_string(tg_reqs);
+            if (err.empty()) {
+                std::printf("TOGGLE %s %d %d %s\n", name.c_str(), old, v, at.c_str());
+                std::fprintf(stderr, "strata serve: toggle: %s %d -> %d at %s (%.0f ms to a quiet point)\n", name.c_str(),
+                             old, v, at.c_str(), tg_now() - t0);
+            } else {
+                std::printf("TOGGLE ERR %s %s\n", name.c_str(), err.c_str());
+                std::fprintf(stderr, "strata serve: toggle: %s %d refused: %s\n", name.c_str(), v, err.c_str());
+            }
+            std::fflush(stdout);
+            std::fflush(stderr);
+        };
+        const auto tg_line = [&](const std::string& l) {
+            if (l == "TOGGLES") {
+                int n = 0;
+                const tog::Rule* r = tog::rules(n);
+                std::string s;
+                for (int i = 0; i < n; ++i) {
+                    const int kt = r[i].knob == &tog::mmq_ktail ? strata::prefill::mmq::ktail_toggle(-1) : -1;
+                    s += std::string(" ") + r[i].name + "=" + std::to_string(kt >= 0 ? kt : r[i].knob->get());
+                }
+                std::printf("TOGGLE LIST%s req=%lld\n", s.c_str(), tg_reqs);
+                std::fflush(stdout);
+                return;
+            }
+            std::string name, val;
+            int v = 0;
+            if (!tog::parse_set(l, name, val) || !tog::parse_value(tog::canon(name), val, v)) {
+                std::printf("TOGGLE ERR %s expected: SET <NAME> <int>\n", name.empty() ? "-" : tog::canon(name).c_str());
+                std::fflush(stdout);
+                return;
+            }
+            tg_wait.push(tog::canon(name), v, tg_now());
+            tg_wait.flush(tg_quiet(), tg_apply);
+        };
         for (;;) {
+            if (!tg_wait.q.empty()) tg_wait.flush(tg_quiet(), tg_apply);
             line_drain_ms = 0.0;
             bool adm_direct = false;   // STRATA_SLOT_ADMIT: this BGEN is read beside the slots (adm_run)
             // STRATA_READ_YIELD: held reads go on unless a text request the old way waits first (at most
@@ -16876,6 +16945,11 @@ int main(int argc, char** argv) {
             } else {
                 adm_direct = adm_take(line);
             }
+            if (tg_on && (line.rfind("SET ", 0) == 0 || line == "TOGGLES")) {
+                tg_line(line);
+                continue;
+            }
+            if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) ++tg_reqs;
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {

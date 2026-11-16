@@ -59,6 +59,11 @@ STRATA_KQ_EXPORT int strata_kq_tab_init(int device) {
     return (int) e;
 }
 
+// STRATA_TEST_TOGGLE: STRATA_MMQ_KTAIL's flag (v < 0: asked only) -> the value before
+STRATA_KQ_EXPORT int strata_kq_tab_ktail(int v) {
+    return v < 0 ? sm::tab_ktail_flag().load() : sm::tab_ktail_flag().exchange(v != 0 ? 1 : 0);
+}
+
 STRATA_KQ_EXPORT int strata_kq_tab_has(int type) { return dispatch(nullptr, (ggml_type) type, nullptr, nullptr, nullptr) > 0; }
 
 STRATA_KQ_EXPORT int strata_kq_tab_run(int device, int type, const void* args, const void* const* ptrs, void* stream) {

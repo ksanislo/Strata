@@ -127,6 +127,8 @@ void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const 
                    const float* tails, int64_t row0, void* stream);
 /// STRATA_MMQ_SWIGLU_Q8=1 (read once; logs when on): the down product's activations straight from GU.
 bool swiglu_q8_requested();
+/// STRATA_TEST_TOGGLE: strata_kq_tab's STRATA_MMQ_KTAIL (v < 0 asks) -> the value before; -1: not toggleable here.
+int ktail_toggle(int v);
 /// swiglu (tails null) or swiglu_scaled (tails, bounds, n, row0 as there) of `rows` GU rows, written as quantize(h, nullptr,
 /// xq, t, n_ff, n_ff, rows) writes it - the same bytes, without h.  false (nothing written) where it does not apply:
 /// NVFP4 W4A4 activations, HIP, an unknown q8_1 layout.
