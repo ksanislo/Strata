@@ -1300,6 +1300,8 @@ class StrataEngine:
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self._toggles = queue.Queue()                   # TOGGLE lines (STRATA_TEST_TOGGLE=1: toggle())
+        self._toggle_lock = threading.Lock()
         self.estats = EngineStats()                     # /metrics' engine-wide figures, counted by the pump
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
@@ -1335,6 +1337,10 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            tq = self.__dict__.get("_toggles")
+            if tq is not None and line.startswith("TOGGLE "):   # a SET's / TOGGLES' answer: toggle()
+                tq.put(line)
+                continue
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
                 if sample is not None and self.proc is proc:
@@ -1389,6 +1395,8 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if self.__dict__.get("_toggles") is not None:
+            self._toggles.put(None)
 
     # --session-dir (engine notes on its stdout, from any of its threads): the folder's state for /status, the last
     # request's context source for the request line, and one plain line per event in the server's output
@@ -1581,6 +1589,49 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
+
+    def toggle(self, name: str | None = None, value: int | str | None = None, timeout: float = 900.0) -> dict:
+        """Tests (an engine started with STRATA_TEST_TOGGLE=1 says INFO toggle=1): a whitelisted prompt-path switch's
+        new value, applied by the engine at its next quiet point (no slot decoding, no prompt read: between requests)
+        -> {name, old, new, at}; no name: the live values {values, at}.  ValueError: refused or not offered;
+        TimeoutError: no quiet point in time."""
+        if not (self.info or {}).get("toggle"):
+            raise ValueError("the engine was not started with STRATA_TEST_TOGGLE=1")
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        want = None
+        if name is not None:
+            want = str(name)
+            want = want[5:] if want.startswith("MAYA_") else want
+            want = want if want.startswith("STRATA_") else "STRATA_" + want
+            if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value) or " " in str(value):
+                raise ValueError("value: an int (STRATA_BF16_TC_SKIP also takes its words, e.g. indexer,router)")
+        with self._toggle_lock:
+            while not self._toggles.empty():           # (a timed-out call's late answer)
+                self._toggles.get_nowait()
+            try:
+                with self.wlock:
+                    self.proc.stdin.write("TOGGLES\n" if want is None else f"SET {want} {value}\n")
+                    self.proc.stdin.flush()
+            except OSError:
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+            end = time.monotonic() + timeout
+            while True:
+                try:
+                    line = self._toggles.get(timeout=max(0.01, end - time.monotonic()))
+                except queue.Empty:
+                    raise TimeoutError(f"no quiet point in {timeout:.0f} s (a request still running?)") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                f = line.split()
+                if want is None and len(f) >= 2 and f[1] == "LIST":
+                    vals = dict(x.split("=", 1) for x in f[2:] if "=" in x)
+                    at = vals.pop("req", None)
+                    return {"values": {k: int(v) for k, v in vals.items()}, "at": f"req={at}" if at else None}
+                if want is not None and len(f) >= 3 and f[1] == "ERR" and f[2] in (want, "-"):
+                    raise ValueError(f"{want}: " + " ".join(f[3:]))
+                if want is not None and len(f) >= 5 and f[1] == want:
+                    return {"name": want, "old": int(f[2]), "new": int(f[3]), "at": f[4]}
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
@@ -7193,6 +7244,10 @@ def make_handler(svc: Service):
                                                         "mem_total": None, "util": None, "temp": None, "power": None})
                     self._json(200, snapshot)
                 return
+            if path == "/api/test/toggle":                   # STRATA_TEST_TOGGLE engines only (tests)
+                if self._authorized():
+                    self._test_toggle(None)
+                return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():
                     request_id = parse_qs(urlsplit(self.path).query).get("id", [None])[0]
@@ -7302,6 +7357,25 @@ def make_handler(svc: Service):
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
+        def _test_toggle(self, req):
+            """Tests: POST {"name", "value"[, "timeout"]} sets a STRATA_TEST_TOGGLE engine's prompt-path switch at its
+            next quiet point; GET lists them.  404 unless the engine said INFO toggle=1."""
+            eng = svc.engine
+            if not hasattr(eng, "toggle") or not (getattr(eng, "info", None) or {}).get("toggle"):
+                self._json(404, {"error": {"type": "not_found", "message": "no test toggles (STRATA_TEST_TOGGLE=1)"}})
+                return
+            try:
+                if req is None:
+                    self._json(200, eng.toggle())
+                    return
+                if not req.get("name") or "value" not in req:
+                    raise ValueError('expected {"name": "<switch>", "value": <int>}')
+                self._json(200, eng.toggle(req["name"], req["value"], float(req.get("timeout", 900))))
+            except TimeoutError as e:
+                self._json(504, {"error": {"type": "timeout", "message": str(e)}})
+            except (ValueError, EngineDied) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+
         def do_POST(self):
             try:
                 self._post()
@@ -7402,6 +7476,9 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/api/test/toggle":
+                    self._test_toggle(req)
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
