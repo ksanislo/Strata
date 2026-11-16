@@ -6,13 +6,18 @@
 // against an FP64 reference on sampled tokens (the fused one must be as close to it as cuBLAS).
 //   gr_upmix_parity            the checks (T = 1 .. 32768)
 //   gr_upmix_parity --bench    and the timings of the pair and the fused kernel at T = 2048 / 8192 / 32768
-//   gr_upmix_parity --sweep    and a bitwise sweep of T = 64 .. 8192 (step 64)
+//   gr_upmix_parity --sweep    and a bitwise sweep of EVERY T = 64 .. 8192 (prefixes of one 8192-token input; cuBLAS picks
+//                              its kernel, split / sliced-K included, by T)
 // On sm_75 it checks gr_upmix_sm75 (STRATA_UPMIX_SM75) against the STRATA_BF16_TC pair (FP16 GEMM + gr_mix_r; the test
 // sets STRATA_BF16_TC=1), plus inputs with FP16-overflowing and FP16-subnormal values (the conversion's clamp/rounding).
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
+
+#include <climits>
+#include <fstream>
+#include <set>
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +32,35 @@
 namespace {
 
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-bool g_sm75 = false;   // the card is sm_75: gr_upmix_sm75 is the fused kernel under test
+bool g_sm75 = false;
+
+// the cuBLAS / cudart files this process resolved (they decide the reference GEMM's kernels: must be the engine's)
+void print_libs() {
+    std::ifstream f("/proc/self/maps");
+    std::set<std::string> seen;
+    for (std::string l; std::getline(f, l);) {
+        const size_t i = l.find('/');
+        if (i == std::string::npos) continue;
+        const std::string path = l.substr(i);
+        if (path.find("libcublas") == std::string::npos && path.find("libcudart") == std::string::npos) continue;
+        if (!seen.insert(path).second) continue;
+        char rp[PATH_MAX];
+        std::printf("lib: %s -> %s\n", path.c_str(), realpath(path.c_str(), rp) ? rp : "?");
+    }
+    int rt = 0, drv = 0;
+    cudaRuntimeGetVersion(&rt);
+    cudaDriverGetVersion(&drv);
+    std::printf("lib: cudart %d, driver %d\n", rt, drv);
+}
+
+template <typename U>
+__global__ void diff_kernel(const U* a, const U* b, size_t n, unsigned long long* cnt, unsigned* maxd, bool f32) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        if (a[i] != b[i]) {
+            atomicAdd(cnt, 1ull);
+            if (f32) atomicMax(maxd, __float_as_uint(fabsf(__uint_as_float((unsigned) a[i]) - __uint_as_float((unsigned) b[i]))));
+        }
+}   // the card is sm_75: gr_upmix_sm75 is the fused kernel under test
 
 bool upmix(const uint16_t* lo16, const uint16_t* wu, const float* R, const float* rs, const float* w, float* mixed,
            uint16_t* bf, uint16_t* h, int64_t T, cudaStream_t st) {
@@ -265,17 +298,53 @@ int main(int argc, char** argv) {
                             4099, 6144, 8192, 32768}) fails += check(gm, st, gated, T, seed++);
     if (g_sm75)
         for (const int64_t T : {64, 1000, 8192}) fails += check(gm, st, gated, T, seed++, true);
-    if (do_sweep) {   // which chunk sizes are bitwise (cuBLAS picks its kernel by T)
+    print_libs();   // (after the first GEMMs: cuBLAS / cuBLASLt are loaded by now)
+    if (do_sweep) {   // EVERY T: the outputs (FP32 mixed + both 16-bit images) of rows 0..T-1, compared on the GPU
+        Inputs in(8192, 977);
+        Outputs ref(8192), got(8192);
+        unsigned long long* cnt = dalloc<unsigned long long>(1);
+        unsigned* maxd = dalloc<unsigned>(1);
         int nb = 0, nt = 0;
+        float worst = 0.0f;
         std::string notb;
-        for (int64_t T = 64; T <= 8192; T += 64) {
-            int b = 0;
-            fails += check(gm, st, gated, T, seed++, false, true, &b);
-            ++nt; nb += b;
-            if (!b) notb += " " + std::to_string(T);
+        int64_t run0 = -1, prev = -1;
+        auto flush = [&] {
+            if (run0 < 0) return;
+            notb += " " + std::to_string(run0) + (prev > run0 ? "-" + std::to_string(prev) : "");
+            run0 = -1;
+        };
+        for (int64_t T = 64; T <= 8192; ++T) {
+            gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
+            strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, ref.mixed, ref.bf, T, st, ref.h);
+            if (!upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, got.mixed, got.bf, got.h, T, st)) {
+                std::printf("FAIL sweep T=%lld: the fused kernel refused\n", (long long) T);
+                ++fails;
+                break;
+            }
+            cudaMemsetAsync(cnt, 0, 8, st);
+            cudaMemsetAsync(maxd, 0, 4, st);
+            const size_t n = (size_t) T * N;
+            diff_kernel<uint32_t><<<1024, 256, 0, st>>>((const uint32_t*) ref.mixed, (const uint32_t*) got.mixed, n, cnt, maxd, true);
+            diff_kernel<uint16_t><<<1024, 256, 0, st>>>(ref.bf, got.bf, n, cnt, maxd, false);
+            diff_kernel<uint16_t><<<1024, 256, 0, st>>>(ref.h, got.h, n, cnt, maxd, false);
+            unsigned long long c = 0;
+            unsigned md = 0;
+            cudaMemcpyAsync(&c, cnt, 8, cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(&md, maxd, 4, cudaMemcpyDeviceToHost, st);
+            if (!ck(cudaStreamSynchronize(st), "sweep")) { ++fails; break; }
+            ++nt;
+            if (c == 0) { ++nb; flush(); continue; }
+            float mf;
+            std::memcpy(&mf, &md, 4);
+            worst = std::max(worst, mf);
+            if (run0 < 0) run0 = T;   // (a bitwise T flushes, so a run is contiguous)
+            prev = T;
         }
-        std::printf("sweep T = 64 .. 8192 step 64: %d of %d bitwise%s%s\n", nb, nt, notb.empty() ? "" : "; not bitwise:",
-                    notb.c_str());
+        flush();
+        std::printf("sweep T = 64 .. 8192 every T: %d of %d bitwise%s%s (max |diff| of mixed where not: %.3e)\n", nb, nt,
+                    notb.empty() ? "" : "; not bitwise:", notb.c_str(), (double) worst);
+        cudaFree(cnt);
+        cudaFree(maxd);
     }
     if (do_bench) {
         std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
