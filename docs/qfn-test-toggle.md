@@ -63,11 +63,11 @@ captures. The only graph capture sites are session.cpp, verify.cpp, mtp.cpp, gra
 
 | switch | values | site | bits | note |
 |---|---|---|---|---|
-| STRATA_MMQ_DIRECT | 0, 1 (1 only if loaded 1) | prefill.cpp:4754 (per layer, per chunk); load-time parts kept: moe_mmq.cu:698 direct_mode (plan prefill.cpp:1319, guard :2589, tab open mmq_kq_loader.cpp:145) | exact (gather = same bytes) | 0 under a =1 load is the `=2` gathering reference: same cache size |
+| STRATA_MMQ_DIRECT | 0, 1 (1 only if loaded 1) | prefill.cpp:4755 (per layer, per chunk); load-time parts kept: moe_mmq.cu:698 direct_mode (plan prefill.cpp:1319, guard :2589, tab open mmq_kq_loader.cpp:145) | exact (gather = same bytes) | 0 under a =1 load is the `=2` gathering reference: same cache size |
 | STRATA_MMQ_KTAIL | 0, 1 | moe_mmq_tab.hpp:14 tab_ktail_flag (in the DSO), export mmq_kq_tab_lib.cu:63 `strata_kq_tab_ktail` | exact | needs the tab library open (MMQ_DIRECT=1/2 at load) and this build's library |
-| STRATA_MMQ_SWIGLU_Q8 | 0, 1 | moe_mmq.cu:801 swiglu_q8_requested (used prefill.cpp:4892, :5081) | exact | H is always allocated (the fallback writes it) |
-| STRATA_BF16_TC | 0, 1 (1 only if loaded 1) | gemm.cu:825 bf16_path | inexact (FP16 TC vs cuBLAS BF16) | `m.xn_f16` stays the load's (prefill.cpp:1653); an off arm under an on load converts X back to BF16 (exact values, small extra pass) |
-| STRATA_BF16_TC_SKIP | 0..31 mask, or words (`none`, `indexer,router,ssm,hc,ple`) | prefill.cpp:363 bf16_tc_skip (TcHold per call) | inexact | the hc bit's effect on xn_f16 stays the load's |
+| STRATA_MMQ_SWIGLU_Q8 | 0, 1 | moe_mmq.cu:801 swiglu_q8_requested (used prefill.cpp:4893, :5082) | exact | H is always allocated (the fallback writes it) |
+| STRATA_BF16_TC | 0, 1 (1 only if loaded 1) | gemm.cu:825 bf16_path | inexact (FP16 TC vs cuBLAS BF16) | the xn16 image follows it per layer (prefill.cpp:3434: the load's `m.xn_f16` and the TC path still on and hc not skipped), so an off arm writes BF16 xn16 as an off load does. A load with it unset (-1, auto: off on sm_75) can SET 0 but not return to -1 (harmless on sm_75) |
+| STRATA_BF16_TC_SKIP | 0..31 mask, or words (`none`, `indexer,router,ssm,hc,ple`) | prefill.cpp:363 bf16_tc_skip (TcHold per call) | inexact | adding hc drops the FP16 xn16 per layer (as above). Removing hc on a load that started with it skipped runs TC without the xn16 shortcut: the same values, an extra conversion pass (timing skew only) |
 | STRATA_SELECT_SM75 | 0, 1 | qsa_select.cu:2007 block_scores_sm75 (only caller prefill.cpp:3654) | inexact (QFN top-1 bar) | prompt only; per-device check lazy |
 | STRATA_GDN_KEYHEAD | -1, 0, 1 | kernels.cu:851 gdn_keyhead_ok (prompt recurrence, kernels.cu:2750) | exact | verdict cache per floor |
 
@@ -121,41 +121,56 @@ Any other name is refused as "not a runtime switch (not reviewed)". The full inv
 
 ## Caveats for a measurement
 
-- An off arm of MMQ_DIRECT or BF16_TC under an on load keeps the load's memory: the slot guard, the conversion
-  buffers and xn_f16. That is a clean A/B of the mechanism at equal cache size. It is not "a load with it off".
+- An off arm of MMQ_DIRECT or BF16_TC under an on load keeps the load's memory: the slot guard and the conversion
+  buffers. That is a clean A/B of the mechanism at equal cache size. It is not "a load with it off".
   Confirm a ship decision with one fresh load.
+- **A SET that times out still lands.** The engine keeps it queued and applies it at the next quiet point; there is no
+  cancel. The server then refuses every further toggle on that engine ("restart the engine") and logs a WARNING for
+  any answer nobody asked for. bench/util/toggle.py raises `LoadTainted` on a 504: abort that load, never go on.
+  `Toggle.set(..., expect_at="req=N")` checks the ack's point.
+- SET / TOGGLES lines skip the pipe drain the serve loop does before other lines mid-batch, so sending one does
+  not disturb the running windows' timing.
 - A SET waits while any request runs. Send it between requests: the harness waits for the ack. Engine-level
   drivers (qkl.py style) get the ack line on stdout.
 - A server restart (a dead engine) starts again from the env values. Re-check `GET /api/test/toggle`.
 
 ## Card smoke (not run): /data/llm/bench/qfn-toggle/smoke.py
 
-1 load, about 8 min (Q4: about 90 s load, 13 prompt reads of 12-13K tokens). Run it under a GPU claim, with
+2 loads, about 11 min (Q4: about 90 s per load, 15 prompt reads of 12-13K tokens). Run it under a GPU claim, with
 `python3 bench/qfn-toggle/make-cfg.py cfg.json` (the live Q4 config on build-tt, with the frozen profile) and then
 `python3 -I bench/qfn-toggle/smoke.py cfg.json OUT`. It drives the engine on stdin with qkl.py's fixed args and env:
 logpos top-64 and first-window logits, no session dir and `--prompt-cache 0`. Prompt A (yaml-config: a 12K head on
 the batched prompt path, then a 1K window tail) alternates with filler B (prose-notes), so A is never reused. The
 arms are SET lines between requests:
 
+Load 1 (the Q4 live values):
+
 1. **base**: the load values.
 2. **exact-off**: MMQ_DIRECT, MMQ_KTAIL and MMQ_SWIGLU_Q8 set to 0.
-3. **base2**: back to the load values.
-4. **off**: all 7 switches flipped: BF16_TC 0, SKIP 7, SELECT_SM75 0, KEYHEAD -1.
-5. **on**: the load values.
-6. **off2**: all 7 flipped again.
+3. **base2**: those three back to the load values.
+4. **tc-off**: BF16_TC 0, BF16_TC_SKIP 7, SELECT_SM75 0, GDN_KEYHEAD -1.
+5. **on**: those four back to the load values.
+6. **tc-off2**: the four flipped again.
+
+Load 2 is fresh, with the tc-off values in its env (BF16_TC=0, SKIP=indexer,router,ssm, SELECT_SM75=0,
+GDN_KEYHEAD=-1) and everything else as load 1. It runs B, then A once.
 
 It passes when all of these hold:
 
-- Every SET is acked with the value, and the engine log has the toggle lines.
+- Every SET is acked with the value at the expected `req=` (the requests sent so far), and the engine log has the
+  toggle lines. Any ack that takes longer than 120 s aborts the run, because a late SET would taint the load.
 - A(base) == A(exact-off) == A(base2) == A(on) byte for byte, comparing first logits and logpos top-64 rows. This
   shows the exact switches are exact and that off -> on returns to an identical state.
-- A(off) == A(off2) byte for byte.
+- A(tc-off) == A(tc-off2) == load 2's A, byte for byte. The second equality shows the runtime off arm is a faithful
+  off load (the xn16 fix). It assumes a fresh load reproduces load 1's state for A: the qkl floor across loads was 0
+  in bench/qfn-exact3, but here A in load 1 comes after more requests. If only this check fails, rerun load 2 with
+  the base values and compare it to A(base) first, to tell a cross-load floor from a toggle fault.
 - ctx_reused < 64 on every A run, which proves the head was read again.
 - The refusals behave: STRATA_KQL is class b, STRATA_MMQ_KQ is class c, STRATA_BF16_TC 2 and STRATA_MMQ_DIRECT 2 are
   refused, and an unknown name is refused.
 - A SET written during a GEN is acked only after that GEN's DONE.
 
-It also reports the base-vs-off first-window KL for information. Note the assumption that QFN with qkl's fixed args
+It also reports the base-vs-tc-off first-window KL for information. Note the assumption that QFN with qkl's fixed args
 is repeatable within one load: the qkl floor (A vs A2) was 0 in bench/qfn-exact3. If A(base) != A(base2) while
 nothing was toggled in between, that is the run-to-run floor, not the toggle.
 
