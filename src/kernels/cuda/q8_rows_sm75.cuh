@@ -16,6 +16,9 @@
 //   default "44444444"); '0' = not taken; rows layout with R = 1, 2, 4, 8 rows a warp: '1' '2' '4' '8' (order auto:
 //   inner while 4 R ncols <= 64), 'i' 'j' 'k' 'l' (inner), 'o' 'p' 'q' 'r' (outer); split layout 'a' 'b' 'c' (R = 1, 2, 4).
 //   8 rows are taken up to 4 columns (4 beyond).
+//   's' = rows, R = 16, outer, one chunk in flight (exact; up to 4 columns, 4 beyond).
+//   'u' = rows, R = 16, ONE accumulator per output (lane's chunks in natural order, then the tree): NOT bitwise the default
+//   kernels (different summation order), bench reference only (the "1 warp, 16 rows" llama.cpp layout).
 #if !defined(__HIPCC__)
 constexpr int Q8R_WARPS = 8;
 constexpr std::size_t Q8R_MAX_SMEM = 64 * 1024;   // Turing's per-workgroup maximum (opt-in above 48 KB)
@@ -31,7 +34,7 @@ int q8r_env_int(const char* name, int dflt) {
 bool q8r_valid_tab(const std::string& s) {
     if (s.size() != 8) return false;
     for (char c : s)
-        if (std::string("01248ijklopqrabc").find(c) == std::string::npos) return false;
+        if (std::string("01248ijklopqrabcsu").find(c) == std::string::npos) return false;
     return true;
 }
 
@@ -44,13 +47,15 @@ const std::string& q8r_tab(int cls) {   // 0 small, 1 mid, 2 head
     return q8r_valid_tab(g_q8r_tab[cls]) ? g_q8r_tab[cls] : env[cls];
 }
 
-// a table character: layout 0 none, 1 rows, 2 split; rows a warp; order 0 auto, 1 inner, 2 outer
+// a table character: layout 0 none, 1 rows, 2 split; rows a warp; order 0 auto, 1 inner, 2 outer, 3 single (inexact)
 struct Q8rV { int layout = 0, r = 0, order = 0; };
 Q8rV q8r_decode(char c) {
     Q8rV v;
     const std::string rows = "1248ijklopqr", split = "abc";
     if (const auto p = rows.find(c); p != std::string::npos) { v.layout = 1; v.r = 1 << (p % 4); v.order = int(p / 4); }
     else if (const auto q = split.find(c); q != std::string::npos) { v.layout = 2; v.r = 1 << q; }
+    else if (c == 's') { v.layout = 1; v.r = 16; v.order = 2; }
+    else if (c == 'u') { v.layout = 1; v.r = 16; v.order = 3; }
     return v;
 }
 
@@ -177,6 +182,22 @@ __device__ __forceinline__ void q8r_virtual_warp(const Q80Block* const (&wr)[R],
     }
 }
 
+// the same, one chunk's weights in flight (R = 16: two would not fit the registers beside 2 R ncols accumulators)
+template<int NCOLS, int R, bool SMEM>
+__device__ __forceinline__ void q8r_virtual_warp1(const Q80Block* const (&wr)[R], const int* sq, const float* sd,
+                                                  const Q81Block* __restrict__ x, int n_in, int nb, int nm, int v, int lane,
+                                                  int kqs, float (&acc)[R][NCOLS]) {
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) acc[i][j] = 0.0f;
+    for (int m = v; m < nm; m += 4) {
+        const int ka = 8 * m + lane / 4;
+        const Q8rW<R> wa = q8r_load<R>(wr, min(ka, nb - 1), kqs);
+        if (ka < nb) q8r_apply<NCOLS, R, SMEM>(wa, sq, sd, x, n_in, nb, ka, kqs, acc);
+    }
+}
+
 template<int R>
 __device__ __forceinline__ void q8r_rows_of(const Q80Block* __restrict__ w1, const Q80Block* __restrict__ w2, int n_out,
                                             int rows, int nb, int row0, const Q80Block* (&wr)[R]) {
@@ -204,7 +225,8 @@ __device__ __forceinline__ void q8r_write(float (&s)[R][NCOLS], float* __restric
 }
 
 // rows layout: a warp per R rows (w2 != nullptr: rows n_out.. are w2's into y2), persistent workgroups
-template<int NCOLS, int R, bool OUTER>
+// ORD: 0 inner, 1 outer, 2 single (one accumulator set, chunks in natural order: inexact)
+template<int NCOLS, int R, int ORD>
 __launch_bounds__(Q8R_WARPS * WARP)
 __global__ void q8r_rows_kernel(const Q80Block* __restrict__ w1, const Q80Block* __restrict__ w2, const Q81Block* __restrict__ x,
                                 float* __restrict__ y1, float* __restrict__ y2, int n_in, int n_out, int check) {
@@ -231,11 +253,22 @@ __global__ void q8r_rows_kernel(const Q80Block* __restrict__ w1, const Q80Block*
         const Q80Block* wr[R];
         q8r_rows_of<R>(w1, w2, n_out, rows, nb, row0, wr);
         float s[R][NCOLS];
-        if constexpr (OUTER) {
+        if constexpr (ORD == 2) {
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) s[i][j] = 0.0f;
+            for (int m = 0; m < nm; ++m) {
+                const int ka = 8 * m + lane / 4;
+                const Q8rW<R> wa = q8r_load<R>(wr, min(ka, nb - 1), kqs);
+                if (ka < nb) q8r_apply<NCOLS, R, true>(wa, sq, sd, x, n_in, nb, ka, kqs, s);
+            }
+        } else if constexpr (ORD == 1) {
 #pragma unroll
             for (int v = 0; v < 4; ++v) {
                 float acc[R][NCOLS];
-                q8r_virtual_warp<NCOLS, R, true>(wr, sq, sd, x, n_in, nb, nm, v, lane, kqs, acc);
+                if constexpr (R >= 16) q8r_virtual_warp1<NCOLS, R, true>(wr, sq, sd, x, n_in, nb, nm, v, lane, kqs, acc);
+                else q8r_virtual_warp<NCOLS, R, true>(wr, sq, sd, x, n_in, nb, nm, v, lane, kqs, acc);
 #pragma unroll
                 for (int i = 0; i < R; ++i)
 #pragma unroll
@@ -319,7 +352,7 @@ __global__ void q8r_split_kernel(const Q80Block* __restrict__ w1, const Q80Block
     q8r_write<NCOLS, R>(acc, y1, y2, n_in, n_out, rows, row0, lane, check);
 }
 
-template<int NCOLS, int R, bool OUTER>
+template<int NCOLS, int R, int ORD>
 void q8r_rows_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
                      cudaStream_t s) {
     static std::atomic<int> smem_set[16];   // per device: the largest dynamic shared memory opted in so far
@@ -329,7 +362,7 @@ void q8r_rows_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, 
     dev = dev >= 0 && dev < 16 ? dev : 0;
     const std::size_t smem = q8r_smem(NCOLS, n_in);
     if (smem > 48 * 1024 && int(smem) > smem_set[dev].load()) {
-        cudaFuncSetAttribute(q8r_rows_kernel<NCOLS, R, OUTER>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+        cudaFuncSetAttribute(q8r_rows_kernel<NCOLS, R, ORD>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
         cudaGetLastError();
         smem_set[dev] = int(smem);
     }
@@ -345,7 +378,7 @@ void q8r_rows_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, 
     for (auto& e : occ[dev]) {
         const long long v = e.load();
         if (v == 0) {
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q8r_rows_kernel<NCOLS, R, OUTER>, Q8R_WARPS * WARP, smem);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q8r_rows_kernel<NCOLS, R, ORD>, Q8R_WARPS * WARP, smem);
             cudaGetLastError();
             per_sm = std::max(1, std::min(per_sm, 255));
             e = (static_cast<long long>(n_in) << 8) | per_sm;
@@ -354,24 +387,29 @@ void q8r_rows_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, 
         if ((v >> 8) == n_in) { per_sm = int(v & 255); break; }
     }
     if (per_sm == 0) {   // more than 8 widths: ask each time
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q8r_rows_kernel<NCOLS, R, OUTER>, Q8R_WARPS * WARP, smem);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q8r_rows_kernel<NCOLS, R, ORD>, Q8R_WARPS * WARP, smem);
         cudaGetLastError();
     }
     const int rows = w2 != nullptr ? 2 * n_out : n_out;
     const int groups = (rows + R - 1) / R;
     const int grid = std::min((groups + Q8R_WARPS - 1) / Q8R_WARPS, sms[dev].load() * std::max(1, per_sm));
-    q8r_rows_kernel<NCOLS, R, OUTER><<<unsigned(grid), Q8R_WARPS * WARP, smem, s>>>(w1, w2, x, y1, y2, n_in, n_out,
+    q8r_rows_kernel<NCOLS, R, ORD><<<unsigned(grid), Q8R_WARPS * WARP, smem, s>>>(w1, w2, x, y1, y2, n_in, n_out,
                                                                                    q8r_check_mode());
 }
 
 template<int NCOLS, int R>
 void q8r_rows_order(int o, const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in,
                     int n_out, cudaStream_t s) {
-    const bool outer = o == 2 || (o == 0 && 4 * R * NCOLS > 64);
-    if constexpr (4 * R * NCOLS <= 128) {   // inner keeps 4 R ncols accumulators: not instantiated beyond 128
-        if (!outer) { q8r_rows_launch<NCOLS, R, false>(w1, w2, x, y1, y2, n_in, n_out, s); return; }
+    if constexpr (R >= 16) {   // 's' (outer) and 'u' (single) only
+        if (o == 3) q8r_rows_launch<NCOLS, R, 2>(w1, w2, x, y1, y2, n_in, n_out, s);
+        else q8r_rows_launch<NCOLS, R, 1>(w1, w2, x, y1, y2, n_in, n_out, s);
+        return;
     }
-    q8r_rows_launch<NCOLS, R, true>(w1, w2, x, y1, y2, n_in, n_out, s);
+    const bool outer = o >= 2 || (o == 0 && 4 * R * NCOLS > 64);
+    if constexpr (4 * R * NCOLS <= 128) {   // inner keeps 4 R ncols accumulators: not instantiated beyond 128
+        if (!outer) { q8r_rows_launch<NCOLS, R, 0>(w1, w2, x, y1, y2, n_in, n_out, s); return; }
+    }
+    q8r_rows_launch<NCOLS, R, 1>(w1, w2, x, y1, y2, n_in, n_out, s);
 }
 
 template<int NCOLS, int R>
@@ -391,6 +429,8 @@ void q8r_launch_n(char c, const Q80Block* w1, const Q80Block* w2, const Q81Block
         switch (v.r) {
             case 1: q8r_rows_order<NCOLS, 1>(v.order, w1, w2, x, y1, y2, n_in, n_out, s); break;
             case 2: q8r_rows_order<NCOLS, 2>(v.order, w1, w2, x, y1, y2, n_in, n_out, s); break;
+            case 16: if constexpr (NCOLS <= 4) { q8r_rows_order<NCOLS, 16>(v.order, w1, w2, x, y1, y2, n_in, n_out, s); break; }
+                    [[fallthrough]];
             case 8: if constexpr (NCOLS <= 4) { q8r_rows_order<NCOLS, 8>(v.order, w1, w2, x, y1, y2, n_in, n_out, s); break; }
                     [[fallthrough]];
             default: q8r_rows_order<NCOLS, 4>(v.order, w1, w2, x, y1, y2, n_in, n_out, s); break;

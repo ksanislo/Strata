@@ -42,7 +42,8 @@ std::vector<int> ints(const std::string& s) {
     while (std::getline(ss, t, ',')) v.push_back(std::atoi(t.c_str()));
     return v;
 }
-const char* VARIANTS = "ijkloqprabc";   // rows inner R 1 2 4 8, outer R 1 4 2 8 (any order), split R 1 2 4
+const char* VARIANTS = "ijkloqprabcsu";   // rows inner R 1 2 4 8, outer R 1 4 2 8 (any order), split R 1 2 4, R 16 s / u
+bool inexact(char v) { return v == 'u'; }   // 'u': one accumulator set, a different summation order (reference only)
 std::string fill8(char c) { return std::string(8, c); }
 
 // calls per decode window (QFN: 36 GDN + 12 QSA layers; hc matrices run in fused_gr, not here)
@@ -140,7 +141,7 @@ int parity() {
                 diff += count_diff(d.y, d.y2, n) + count_diff(d.z, d.z2, n);
                 ++cases;
                 untaken += !took;
-                bad += diff != 0;
+                bad += diff != 0 && !inexact(*v);
                 line += diff ? std::string(" ") + *v + ":DIFF(" + std::to_string(diff) + ")" : std::string(" ") + *v + (took ? ":ok" : ":-");
             }
             std::printf("%6d x %-7d %d col%s%s\n", s.n_in, s.n_out, c, c == 1 ? " " : "s", line.c_str());
@@ -241,7 +242,7 @@ int sweep(const std::string& ggufs, std::vector<int> cols, double bw, double ms_
                     K::native_mmvq(8, w[0], d.xq, d.y2, s.n_in, s.n_out, c, d.st);
                     ck(cudaStreamSynchronize(d.st), "check");
                     diff = count_diff(d.y, d.y2, n);
-                    bad += diff != 0;
+                    bad += diff != 0 && !(a >= 2 && inexact(VARIANTS[a - 2]));
                 }
                 const char name = a == 0 ? 'A' : a == 1 ? 'G' : VARIANTS[a - 2];
                 std::snprintf(buf, sizeof buf, " %c %.1f%s%s", name, tt[a], a >= 2 && !took ? "-" : "", diff ? "!DIFF" : "");
@@ -275,7 +276,11 @@ int sweep(const std::string& ggufs, std::vector<int> cols, double bw, double ms_
                 for (int a = 0; a < 2 + NV; ++a) sum[a] += wgt * kv.second[c][a];
             }
             if (!any) continue;
-            const int best = int(std::min_element(sum.begin() + 2, sum.end()) - sum.begin());
+            int best = 2;
+            for (int a = 2; a < 2 + NV; ++a)
+                if (!inexact(VARIANTS[a - 2]) && (inexact(VARIANTS[best - 2]) || sum[a] < sum[best])) best = a;
+            const int iu = int(std::strchr(VARIANTS, 'u') - VARIANTS) + 2;
+            std::printf("class %d %d cols: inexact u %.1f us/window (%.3f of live)\n", cls, c, sum[iu], sum[iu] / sum[1]);
             const bool take = sum[best] <= margin * sum[1];
             if (take) tab[cls][std::size_t(c - 1)] = VARIANTS[best - 2];
             win_live += sum[1];
